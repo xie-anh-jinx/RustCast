@@ -76,13 +76,31 @@ async fn main() {
         .unwrap_or(false);
 
     let state = AppState::new(
-        db,
+        db.clone(),
         stations.clone(),
         liq_cfg,
         default_engine,
         jwt_secret,
         require_auth,
     );
+
+    // Register any additional multi-mount points stored in PostgreSQL
+    if let Some(database) = &db {
+        for station in &stations {
+            if let Ok(extra_mounts) = database.list_mounts(station.id).await {
+                for m in extra_mounts {
+                    if m.mount_path != station.mount_path {
+                        state.hub.add_extra_mount(
+                            station,
+                            m.mount_path,
+                            m.format,
+                            m.bitrate_kbps,
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     if auto_start {
         for station in &stations {

@@ -8,8 +8,8 @@ use rustcast_core::{EngineStatus, RustCastError, Track};
 use std::collections::VecDeque;
 
 pub use liquidsoap::{
-    render_liquidsoap_script, render_m3u_playlist, write_m3u_playlist, LiquidsoapConfig,
-    LiquidsoapEngine,
+    render_advanced_liquidsoap_script, render_liquidsoap_script, render_m3u_playlist,
+    write_m3u_playlist, LiquidsoapConfig, LiquidsoapEngine,
 };
 pub use native::{strip_id3v1_trailer, strip_id3v2_header, NativePassthroughEngine};
 

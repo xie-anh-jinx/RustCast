@@ -197,6 +197,38 @@ impl MountHub {
         mount
     }
 
+    /// Dynamically registers an extra mount point (e.g. `/radio-64.aac`) for an existing station.
+    pub fn add_extra_mount(
+        &self,
+        parent: &StationConfig,
+        mount_path: String,
+        format: rustcast_core::AudioFormat,
+        bitrate_kbps: u32,
+    ) -> Arc<MountState> {
+        let mut cfg = parent.clone();
+        cfg.mount_path = if mount_path.starts_with('/') {
+            mount_path
+        } else {
+            format!("/{mount_path}")
+        };
+        cfg.format = format;
+        cfg.bitrate_kbps = bitrate_kbps;
+        self.add_station(cfg)
+    }
+
+    /// Removes a specific mount path at runtime.
+    pub fn remove_mount_path(&self, mount_path: &str) -> bool {
+        let normalized = if mount_path.starts_with('/') {
+            mount_path.to_string()
+        } else {
+            format!("/{mount_path}")
+        };
+        let mut guard = self.mounts.write().expect("mounts lock poisoned");
+        let before = guard.len();
+        guard.retain(|m| m.station.mount_path != normalized);
+        guard.len() < before
+    }
+
     /// Removes a station mount by shortcode at runtime.
     pub fn remove_station(&self, shortcode: &str) -> bool {
         let mut guard = self.mounts.write().expect("mounts lock poisoned");

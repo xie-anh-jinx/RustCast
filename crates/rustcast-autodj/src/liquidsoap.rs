@@ -2,7 +2,10 @@
 
 use crate::AudioEngine;
 use async_trait::async_trait;
-use rustcast_core::{EngineStatus, RustCastError, StationConfig, Track};
+use rustcast_core::{
+    EngineStatus, Playlist, PlaylistType, RelayProtocol, RemoteRelay, RustCastError,
+    StationConfig, StationMount, Track,
+};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -80,6 +83,67 @@ pub async fn write_m3u_playlist(
 /// 4. Applies crossfade transitions
 /// 5. Pushes the encoded audio stream to RustCast's built-in Icecast-compatible mount
 pub fn render_liquidsoap_script(station: &StationConfig, cfg: &LiquidsoapConfig) -> String {
+    render_advanced_liquidsoap_script(station, &[], &[], &[], cfg)
+}
+
+fn playlist_safe_slug(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn format_liq_time_predicate(pl: &Playlist) -> Option<String> {
+    let start = pl.schedule_start_time.as_deref()?.trim();
+    let end = pl.schedule_end_time.as_deref()?.trim();
+    if start.is_empty() || end.is_empty() {
+        return None;
+    }
+    let start_liq = start.replace(':', "h");
+    let end_liq = end.replace(':', "h");
+    let time_range = format!("{start_liq}-{end_liq}");
+
+    if pl.schedule_days.is_empty() {
+        Some(time_range)
+    } else {
+        let days = pl
+            .schedule_days
+            .iter()
+            .map(|d| format!("{d}w"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        Some(format!("({days}) and {time_range}"))
+    }
+}
+
+/// Generates a full AzuraCast-parity Liquidsoap 2.x script supporting:
+/// - Weighted default playlists (`random(weights=[...], [...])`)
+/// - Time/day scheduled playlists (`switch(...)`)
+/// - Jingle/sweeper playlists (`once_per_x_songs` via `rotate`, `once_per_hour` via `switch`)
+/// - Live DJ Harbor authentication + connect/disconnect callbacks
+/// - Listener `request.queue`
+/// - Multi-mount outputs (MP3, AAC, OGG, Opus)
+/// - Outbound Remote Relays (Icecast & SHOUTcast)
+pub fn render_advanced_liquidsoap_script(
+    station: &StationConfig,
+    playlists: &[Playlist],
+    extra_mounts: &[StationMount],
+    relays: &[RemoteRelay],
+    cfg: &LiquidsoapConfig,
+) -> String {
     let encoder = station.format.liquidsoap_encoder(station.bitrate_kbps);
     let mount = if station.mount_path.starts_with('/') {
         station.mount_path.clone()
@@ -90,6 +154,128 @@ pub fn render_liquidsoap_script(station: &StationConfig, cfg: &LiquidsoapConfig)
     let metadata_url = format!("{base_url}/api/internal/metadata");
     let dj_auth_url = format!("{base_url}/api/internal/dj-auth");
     let live_event_url = format!("{base_url}/api/internal/live");
+
+    // 1. Build AutoDJ playlist definitions & routing
+    let enabled_playlists: Vec<&Playlist> = playlists.iter().filter(|p| p.is_enabled).collect();
+    let mut playlist_section = String::new();
+    if enabled_playlists.is_empty() {
+        playlist_section.push_str(&format!(
+            r#"# 1. AutoDJ playlist (watches media directory; supports exported .m3u playlists)
+autodj = playlist(
+  id="autodj_{sc}",
+  mode="randomize",
+  reload_mode="watch",
+  "{media_dir}"
+)
+autodj = mksafe(autodj)
+"#,
+            sc = escape_liq(&station.shortcode),
+            media_dir = escape_liq(&station.media_dir),
+        ));
+    } else {
+        playlist_section.push_str("# 1. Multi-Playlist AutoDJ Scheduler\n");
+        let mut default_vars: Vec<(String, i32)> = Vec::new();
+        let mut scheduled_rules: Vec<(String, String)> = Vec::new();
+        let mut per_song_jingles: Vec<(String, i32)> = Vec::new();
+        let mut hourly_rules: Vec<(String, String)> = Vec::new();
+
+        for pl in &enabled_playlists {
+            let slug = playlist_safe_slug(&pl.name);
+            let var = format!("pl_{}_{}", pl.id, slug);
+            let m3u_path = cfg
+                .data_dir
+                .join(&station.shortcode)
+                .join("playlists")
+                .join(format!("{slug}.m3u"));
+
+            playlist_section.push_str(&format!(
+                r#"{var} = playlist(
+  id="{var}",
+  mode="randomize",
+  reload_mode="watch",
+  "{path}"
+)
+"#,
+                var = var,
+                path = escape_liq(&m3u_path.to_string_lossy()),
+            ));
+
+            match pl.playlist_type {
+                PlaylistType::Default => default_vars.push((var, pl.weight.max(1))),
+                PlaylistType::Scheduled => {
+                    if let Some(pred) = format_liq_time_predicate(pl) {
+                        scheduled_rules.push((pred, var));
+                    } else {
+                        default_vars.push((var, pl.weight.max(1)));
+                    }
+                }
+                PlaylistType::OncePerXSongs => {
+                    per_song_jingles.push((var, pl.play_per_songs.max(1)));
+                }
+                PlaylistType::OncePerHour => {
+                    let min = pl.play_per_hour_minute.clamp(0, 59);
+                    hourly_rules.push((format!("{min:02}m00s"), var));
+                }
+                PlaylistType::OncePerXMinutes => {
+                    per_song_jingles.push((var, pl.play_per_minutes.max(1)));
+                }
+            }
+        }
+
+        if default_vars.is_empty() {
+            playlist_section.push_str(&format!(
+                "autodj = playlist(id=\"autodj_{sc}\", mode=\"randomize\", reload_mode=\"watch\", \"{media_dir}\")\n",
+                sc = escape_liq(&station.shortcode),
+                media_dir = escape_liq(&station.media_dir),
+            ));
+        } else if default_vars.len() == 1 {
+            playlist_section.push_str(&format!("autodj = {}\n", default_vars[0].0));
+        } else {
+            let weights = default_vars
+                .iter()
+                .map(|(_, w)| w.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let srcs = default_vars
+                .iter()
+                .map(|(v, _)| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            playlist_section.push_str(&format!(
+                "autodj = random(weights=[{weights}], [{srcs}])\n"
+            ));
+        }
+
+        if !scheduled_rules.is_empty() {
+            let branches = scheduled_rules
+                .iter()
+                .map(|(pred, var)| format!("  ({{ {pred} }}, {var})"))
+                .collect::<Vec<_>>()
+                .join(",\n");
+            playlist_section.push_str(&format!(
+                "autodj = switch(track_sensitive=true, [\n{branches},\n  ({{ true }}, autodj)\n])\n"
+            ));
+        }
+
+        for (jingle_var, every_n) in per_song_jingles {
+            playlist_section.push_str(&format!(
+                "autodj = rotate(weights=[1, {every_n}], [{jingle_var}, autodj])\n"
+            ));
+        }
+
+        if !hourly_rules.is_empty() {
+            let branches = hourly_rules
+                .iter()
+                .map(|(pred, var)| format!("  ({{ {pred} }}, {var})"))
+                .collect::<Vec<_>>()
+                .join(",\n");
+            playlist_section.push_str(&format!(
+                "autodj = switch(track_sensitive=true, [\n{branches},\n  ({{ true }}, autodj)\n])\n"
+            ));
+        }
+
+        playlist_section.push_str("autodj = mksafe(autodj)\n");
+    }
 
     let crossfade_block = if station.crossfade_secs > 0.0 {
         format!(
@@ -102,6 +288,96 @@ pub fn render_liquidsoap_script(station: &StationConfig, cfg: &LiquidsoapConfig)
         "# Crossfade disabled".to_string()
     };
 
+    // Extra multi-mount outputs (MP3 / AAC / OGG / Opus)
+    let mut extra_outputs = String::new();
+    for m in extra_mounts {
+        if m.mount_path == mount {
+            continue;
+        }
+        let m_enc = m.format.liquidsoap_encoder(m.bitrate_kbps);
+        extra_outputs.push_str(&format!(
+            r#"
+output.icecast(
+  {m_enc},
+  id="output_{sc}_mount_{mid}",
+  host="{host}",
+  port={port},
+  password="{source_password}",
+  mount="{m_path}",
+  name="{m_name}",
+  description="{description}",
+  radio
+)
+"#,
+            m_enc = m_enc,
+            sc = escape_liq(&station.shortcode),
+            mid = m.id,
+            host = cfg.rustcast_host,
+            port = cfg.rustcast_port,
+            source_password = escape_liq(&station.source_password),
+            m_path = escape_liq(&m.mount_path),
+            m_name = escape_liq(&m.name),
+            description = escape_liq(&station.description),
+        ));
+    }
+
+    // Remote relay outputs (Icecast / SHOUTcast)
+    for r in relays.iter().filter(|r| r.is_enabled) {
+        let r_enc = r.format.liquidsoap_encoder(r.bitrate_kbps);
+        match r.protocol {
+            RelayProtocol::Icecast => {
+                extra_outputs.push_str(&format!(
+                    r#"
+# Remote Icecast Relay: {r_name}
+output.icecast(
+  {r_enc},
+  id="relay_{sc}_{rid}",
+  host="{r_host}",
+  port={r_port},
+  password="{r_pass}",
+  mount="{r_mount}",
+  name="{name}",
+  radio
+)
+"#,
+                    r_name = escape_liq(&r.name),
+                    r_enc = r_enc,
+                    sc = escape_liq(&station.shortcode),
+                    rid = r.id,
+                    r_host = escape_liq(&r.host),
+                    r_port = r.port,
+                    r_pass = escape_liq(&r.password),
+                    r_mount = escape_liq(&r.mount),
+                    name = escape_liq(&station.name),
+                ));
+            }
+            RelayProtocol::Shoutcast => {
+                extra_outputs.push_str(&format!(
+                    r#"
+# Remote SHOUTcast Relay: {r_name}
+output.shoutcast(
+  {r_enc},
+  id="relay_{sc}_{rid}",
+  host="{r_host}",
+  port={r_port},
+  password="{r_pass}",
+  name="{name}",
+  radio
+)
+"#,
+                    r_name = escape_liq(&r.name),
+                    r_enc = r_enc,
+                    sc = escape_liq(&station.shortcode),
+                    rid = r.id,
+                    r_host = escape_liq(&r.host),
+                    r_port = r.port,
+                    r_pass = escape_liq(&r.password),
+                    name = escape_liq(&station.name),
+                ));
+            }
+        }
+    }
+
     format!(
         r#"# Auto-generated by RustCast for station "{name}" ({shortcode})
 settings.server.telnet := true
@@ -109,15 +385,7 @@ settings.server.telnet.bind_addr := "127.0.0.1"
 settings.server.telnet.port := {telnet_port}
 settings.log.stdout := true
 
-# 1. AutoDJ playlist (watches media directory; supports exported .m3u playlists)
-autodj = playlist(
-  id="autodj_{shortcode}",
-  mode="randomize",
-  reload_mode="watch",
-  "{media_dir}"
-)
-autodj = mksafe(autodj)
-
+{playlist_section}
 # 2. Live DJ authentication against RustCast PostgreSQL DJ accounts
 def authenticate_dj(login) =
   payload = json.stringify({{
@@ -171,7 +439,7 @@ radio = fallback(
 
 {crossfade_block}
 
-# 5. Push real-time metadata updates back to RustCast control plane
+# 6. Push real-time metadata updates back to RustCast control plane
 def notify_rustcast(m) =
   artist = m["artist"] ?? ""
   title = m["title"] ?? ""
@@ -189,7 +457,7 @@ end
 
 radio.on_metadata(notify_rustcast)
 
-# 6. Stream encoded audio into RustCast's built-in HTTP/ICY ingest
+# 7. Primary stream output into RustCast's built-in HTTP/ICY ingest
 output.icecast(
   {encoder},
   id="output_{shortcode}",
@@ -201,11 +469,11 @@ output.icecast(
   description="{description}",
   radio
 )
-"#,
+{extra_outputs}"#,
         name = escape_liq(&station.name),
         shortcode = escape_liq(&station.shortcode),
         telnet_port = station.telnet_port,
-        media_dir = escape_liq(&station.media_dir),
+        playlist_section = playlist_section,
         dj_auth_url = dj_auth_url,
         live_event_url = live_event_url,
         mount = escape_liq(&mount),
@@ -217,6 +485,7 @@ output.icecast(
         port = cfg.rustcast_port,
         source_password = escape_liq(&station.source_password),
         description = escape_liq(&station.description),
+        extra_outputs = extra_outputs,
     )
 }
 
@@ -398,5 +667,118 @@ mod tests {
         assert!(m3u.starts_with("#EXTM3U"));
         assert!(m3u.contains("#EXTINF:243,M83 - Midnight City"));
         assert!(m3u.contains("media/rustcast/m83.mp3"));
+    }
+
+    #[test]
+    fn renders_advanced_playlists_multi_mounts_and_relays() {
+        use chrono::Utc;
+        use rustcast_core::AudioFormat;
+
+        let station = StationConfig::default_station();
+        let cfg = LiquidsoapConfig::default();
+        let playlists = vec![
+            Playlist {
+                id: 1,
+                station_id: 1,
+                name: "General".into(),
+                is_enabled: true,
+                weight: 5,
+                playlist_type: PlaylistType::Default,
+                play_per_songs: 0,
+                play_per_minutes: 0,
+                play_per_hour_minute: 0,
+                schedule_start_time: None,
+                schedule_end_time: None,
+                schedule_days: vec![],
+                is_jingle: false,
+                schedule_cron: None,
+                created_at: Utc::now(),
+            },
+            Playlist {
+                id: 2,
+                station_id: 1,
+                name: "Hits".into(),
+                is_enabled: true,
+                weight: 3,
+                playlist_type: PlaylistType::Default,
+                play_per_songs: 0,
+                play_per_minutes: 0,
+                play_per_hour_minute: 0,
+                schedule_start_time: None,
+                schedule_end_time: None,
+                schedule_days: vec![],
+                is_jingle: false,
+                schedule_cron: None,
+                created_at: Utc::now(),
+            },
+            Playlist {
+                id: 3,
+                station_id: 1,
+                name: "Morning Show".into(),
+                is_enabled: true,
+                weight: 3,
+                playlist_type: PlaylistType::Scheduled,
+                play_per_songs: 0,
+                play_per_minutes: 0,
+                play_per_hour_minute: 0,
+                schedule_start_time: Some("08:00".into()),
+                schedule_end_time: Some("11:00".into()),
+                schedule_days: vec![1, 2, 3, 4, 5],
+                is_jingle: false,
+                schedule_cron: None,
+                created_at: Utc::now(),
+            },
+            Playlist {
+                id: 4,
+                station_id: 1,
+                name: "Station ID".into(),
+                is_enabled: true,
+                weight: 1,
+                playlist_type: PlaylistType::OncePerXSongs,
+                play_per_songs: 5,
+                play_per_minutes: 0,
+                play_per_hour_minute: 0,
+                schedule_start_time: None,
+                schedule_end_time: None,
+                schedule_days: vec![],
+                is_jingle: true,
+                schedule_cron: None,
+                created_at: Utc::now(),
+            },
+        ];
+        let mounts = vec![StationMount {
+            id: 10,
+            station_id: 1,
+            name: "Mobile AAC".into(),
+            mount_path: "/radio-64.aac".into(),
+            format: AudioFormat::Aac,
+            bitrate_kbps: 64,
+            is_default: false,
+            is_public: true,
+            created_at: Utc::now(),
+        }];
+        let relays = vec![RemoteRelay {
+            id: 20,
+            station_id: 1,
+            name: "Backup SHOUTcast".into(),
+            protocol: RelayProtocol::Shoutcast,
+            host: "relay.example.com".into(),
+            port: 8000,
+            mount: "/stream".into(),
+            password: "relay-secret".into(),
+            format: AudioFormat::Mp3,
+            bitrate_kbps: 128,
+            is_enabled: true,
+            created_at: Utc::now(),
+        }];
+
+        let script =
+            render_advanced_liquidsoap_script(&station, &playlists, &mounts, &relays, &cfg);
+        assert!(script.contains("random(weights=[5, 3]"));
+        assert!(script.contains("(1w or 2w or 3w or 4w or 5w) and 08h00-11h00"));
+        assert!(script.contains("rotate(weights=[1, 5], [pl_4_station_id, autodj])"));
+        assert!(script.contains("mount=\"/radio-64.aac\""));
+        assert!(script.contains("output.shoutcast("));
+        assert!(script.contains("host=\"relay.example.com\""));
     }
 }

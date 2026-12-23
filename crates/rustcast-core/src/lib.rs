@@ -129,7 +129,40 @@ pub struct Track {
     pub duration_secs: u64,
 }
 
-/// Represents a playlist belonging to a station.
+/// AzuraCast-compatible playlist scheduling mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistType {
+    Default,
+    Scheduled,
+    OncePerXSongs,
+    OncePerXMinutes,
+    OncePerHour,
+}
+
+impl PlaylistType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Scheduled => "scheduled",
+            Self::OncePerXSongs => "once_per_x_songs",
+            Self::OncePerXMinutes => "once_per_x_minutes",
+            Self::OncePerHour => "once_per_hour",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "scheduled" => Self::Scheduled,
+            "once_per_x_songs" => Self::OncePerXSongs,
+            "once_per_x_minutes" => Self::OncePerXMinutes,
+            "once_per_hour" => Self::OncePerHour,
+            _ => Self::Default,
+        }
+    }
+}
+
+/// Represents a playlist belonging to a station (with AzuraCast scheduling options).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: u64,
@@ -137,7 +170,71 @@ pub struct Playlist {
     pub name: String,
     pub is_enabled: bool,
     pub weight: i32,
+    pub playlist_type: PlaylistType,
+    pub play_per_songs: i32,
+    pub play_per_minutes: i32,
+    pub play_per_hour_minute: i32,
+    pub schedule_start_time: Option<String>,
+    pub schedule_end_time: Option<String>,
+    pub schedule_days: Vec<u8>,
+    pub is_jingle: bool,
     pub schedule_cron: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Additional streaming mount point for a station (e.g. `/radio-64.aac`, `/radio-opus.ogg`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StationMount {
+    pub id: u64,
+    pub station_id: u64,
+    pub name: String,
+    pub mount_path: String,
+    pub format: AudioFormat,
+    pub bitrate_kbps: u32,
+    pub is_default: bool,
+    pub is_public: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Protocol for an outbound remote relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayProtocol {
+    Icecast,
+    Shoutcast,
+}
+
+impl RelayProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Icecast => "icecast",
+            Self::Shoutcast => "shoutcast",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "shoutcast" => Self::Shoutcast,
+            _ => Self::Icecast,
+        }
+    }
+}
+
+/// Outbound remote relay target (re-broadcasts station audio to an external Icecast/SHOUTcast server).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteRelay {
+    pub id: u64,
+    pub station_id: u64,
+    pub name: String,
+    pub protocol: RelayProtocol,
+    pub host: String,
+    pub port: u16,
+    pub mount: String,
+    #[serde(skip_serializing)]
+    pub password: String,
+    pub format: AudioFormat,
+    pub bitrate_kbps: u32,
+    pub is_enabled: bool,
     pub created_at: DateTime<Utc>,
 }
 

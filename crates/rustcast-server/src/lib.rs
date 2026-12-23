@@ -18,8 +18,9 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use rustcast_core::{
-    CreateStationInput, DjAccount, EngineStatus, NowPlaying, Playlist, SongHistoryEntry,
-    SongRequestView, StationConfig, Track, User, UserRole, Webhook, WebhookKind,
+    AudioFormat, CreateStationInput, DjAccount, EngineStatus, NowPlaying, Playlist, PlaylistType,
+    RelayProtocol, RemoteRelay, SongHistoryEntry, SongRequestView, StationConfig, StationMount,
+    Track, User, UserRole, Webhook, WebhookKind,
 };
 use rustcast_stream::{IcyInterleaver, DEFAULT_ICY_METAINT};
 use serde::{Deserialize, Serialize};
@@ -80,12 +81,28 @@ pub fn build_router(state: AppState) -> Router {
         // Playlist mutations + M3U export
         .route("/api/stations/:shortcode/playlists", post(create_playlist))
         .route(
+            "/api/stations/:shortcode/playlists/:playlist_id",
+            delete(delete_playlist),
+        )
+        .route(
             "/api/stations/:shortcode/playlists/:playlist_id/tracks",
             post(add_playlist_track),
         )
         .route(
             "/api/stations/:shortcode/playlists/:playlist_id/export",
             post(export_playlist_m3u),
+        )
+        // Multi-mount points mutations
+        .route("/api/stations/:shortcode/mounts", post(create_mount))
+        .route(
+            "/api/stations/:shortcode/mounts/:mount_id",
+            delete(delete_mount),
+        )
+        // Remote relays mutations
+        .route("/api/stations/:shortcode/relays", post(create_relay))
+        .route(
+            "/api/stations/:shortcode/relays/:relay_id",
+            delete(delete_relay),
         )
         // Live DJ Harbor accounts mutations
         .route("/api/stations/:shortcode/djs", post(create_dj))
@@ -140,6 +157,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/stations/:shortcode/playlists/:playlist_id/tracks",
             get(list_playlist_tracks),
         )
+        .route("/api/stations/:shortcode/mounts", get(list_mounts))
+        .route("/api/stations/:shortcode/relays", get(list_relays))
         .route("/api/stations/:shortcode/djs", get(list_djs))
         .route("/api/stations/:shortcode/webhooks", get(list_webhooks))
         .route("/api/stations/:shortcode/history", get(station_history))
@@ -811,6 +830,21 @@ async fn get_liquidsoap_script(
     Path(shortcode): Path<String>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let engine = state.engine(&shortcode).ok_or(StatusCode::NOT_FOUND)?;
+    if engine.name() == "liquidsoap" {
+        if let (Some(db), Some(mount)) = (&state.db, state.hub.by_shortcode(&shortcode)) {
+            let playlists = db.list_playlists(mount.station.id).await.unwrap_or_default();
+            let mounts = db.list_mounts(mount.station.id).await.unwrap_or_default();
+            let relays = db.list_relays(mount.station.id).await.unwrap_or_default();
+            let script = rustcast_autodj::render_advanced_liquidsoap_script(
+                &mount.station,
+                &playlists,
+                &mounts,
+                &relays,
+                &state.liq_cfg,
+            );
+            return Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], script));
+        }
+    }
     Ok((
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
         engine.render_config(),
@@ -1145,6 +1179,16 @@ async fn list_playlists(
 struct CreatePlaylistPayload {
     name: String,
     weight: Option<i32>,
+    playlist_type: Option<PlaylistType>,
+    play_per_songs: Option<i32>,
+    play_per_minutes: Option<i32>,
+    play_per_hour_minute: Option<i32>,
+    schedule_start_time: Option<String>,
+    schedule_end_time: Option<String>,
+    #[serde(default)]
+    schedule_days: Vec<u8>,
+    #[serde(default)]
+    is_jingle: bool,
     schedule_cron: Option<String>,
 }
 
@@ -1164,16 +1208,260 @@ async fn create_playlist(
         .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
 
     let playlist = db
-        .create_playlist(
+        .create_playlist_advanced(
             mount.station.id,
             payload.name.trim(),
             payload.weight.unwrap_or(3),
+            payload.playlist_type.unwrap_or(PlaylistType::Default),
+            payload.play_per_songs.unwrap_or(0),
+            payload.play_per_minutes.unwrap_or(0),
+            payload.play_per_hour_minute.unwrap_or(0),
+            payload.schedule_start_time.as_deref(),
+            payload.schedule_end_time.as_deref(),
+            &payload.schedule_days,
+            payload.is_jingle,
             payload.schedule_cron.as_deref(),
         )
         .await
         .map_err(|e| err_resp(StatusCode::CONFLICT, e.to_string()))?;
 
     Ok((StatusCode::CREATED, Json(playlist)))
+}
+
+async fn delete_playlist(
+    State(state): State<AppState>,
+    Path((shortcode, playlist_id)): Path<(String, u64)>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    if db
+        .delete_playlist(mount.station.id, playlist_id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(err_resp(
+            StatusCode::NOT_FOUND,
+            format!("playlist {playlist_id} not found"),
+        ))
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Phase 6: Multi-Mount Points & Remote Relays
+// -----------------------------------------------------------------------------
+
+async fn list_mounts(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<StationMount>>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let Some(db) = &state.db else {
+        return Ok(Json(vec![]));
+    };
+
+    let mounts = db
+        .list_mounts(mount.station.id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(mounts))
+}
+
+#[derive(Deserialize)]
+struct CreateMountPayload {
+    name: String,
+    mount_path: String,
+    format: Option<AudioFormat>,
+    bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    is_default: bool,
+    is_public: Option<bool>,
+}
+
+async fn create_mount(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Json(payload): Json<CreateMountPayload>,
+) -> Result<(StatusCode, Json<StationMount>), (StatusCode, Json<ApiError>)> {
+    let parent = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let format = payload.format.unwrap_or(AudioFormat::Mp3);
+    let bitrate = payload.bitrate_kbps.unwrap_or(128);
+
+    let created = if let Some(db) = &state.db {
+        db.create_mount(
+            parent.station.id,
+            payload.name.trim(),
+            payload.mount_path.trim(),
+            format,
+            bitrate,
+            payload.is_default,
+            payload.is_public.unwrap_or(true),
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::CONFLICT, e.to_string()))?
+    } else {
+        let mount_path = if payload.mount_path.starts_with('/') {
+            payload.mount_path.trim().to_string()
+        } else {
+            format!("/{}", payload.mount_path.trim())
+        };
+        StationMount {
+            id: 1,
+            station_id: parent.station.id,
+            name: payload.name.trim().to_string(),
+            mount_path,
+            format,
+            bitrate_kbps: bitrate,
+            is_default: payload.is_default,
+            is_public: payload.is_public.unwrap_or(true),
+            created_at: chrono::Utc::now(),
+        }
+    };
+
+    state
+        .hub
+        .add_extra_mount(&parent.station, created.mount_path.clone(), format, bitrate);
+
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn delete_mount(
+    State(state): State<AppState>,
+    Path((shortcode, mount_id)): Path<(String, u64)>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let parent = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    if let Some(path) = db
+        .delete_mount(parent.station.id, mount_id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        state.hub.remove_mount_path(&path);
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(err_resp(
+            StatusCode::NOT_FOUND,
+            format!("mount {mount_id} not found"),
+        ))
+    }
+}
+
+async fn list_relays(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<RemoteRelay>>, (StatusCode, Json<ApiError>)> {
+    let parent = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let Some(db) = &state.db else {
+        return Ok(Json(vec![]));
+    };
+
+    let relays = db
+        .list_relays(parent.station.id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(relays))
+}
+
+#[derive(Deserialize)]
+struct CreateRelayPayload {
+    name: String,
+    protocol: Option<RelayProtocol>,
+    host: String,
+    port: Option<u16>,
+    mount: Option<String>,
+    password: String,
+    format: Option<AudioFormat>,
+    bitrate_kbps: Option<u32>,
+}
+
+async fn create_relay(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Json(payload): Json<CreateRelayPayload>,
+) -> Result<(StatusCode, Json<RemoteRelay>), (StatusCode, Json<ApiError>)> {
+    let parent = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    let relay = db
+        .create_relay(
+            parent.station.id,
+            payload.name.trim(),
+            payload.protocol.unwrap_or(RelayProtocol::Icecast),
+            payload.host.trim(),
+            payload.port.unwrap_or(8000),
+            payload.mount.as_deref().unwrap_or("/stream"),
+            &payload.password,
+            payload.format.unwrap_or(AudioFormat::Mp3),
+            payload.bitrate_kbps.unwrap_or(128),
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok((StatusCode::CREATED, Json(relay)))
+}
+
+async fn delete_relay(
+    State(state): State<AppState>,
+    Path((shortcode, relay_id)): Path<(String, u64)>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let parent = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    if db
+        .delete_relay(parent.station.id, relay_id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(err_resp(
+            StatusCode::NOT_FOUND,
+            format!("relay {relay_id} not found"),
+        ))
+    }
 }
 
 async fn list_playlist_tracks(

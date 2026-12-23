@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+chrono.workspace = true
 rustcast-core = { path = "../rustcast-core" }
 rustcast-stream = { path = "../rustcast-stream" }
 serde.workspace = true

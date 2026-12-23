@@ -2,8 +2,9 @@
 
 use chrono::{DateTime, Utc};
 use rustcast_core::{
-    AudioFormat, CreateStationInput, DjAccount, Playlist, RustCastError, SongHistoryEntry,
-    SongRequestView, StationConfig, Track, User, UserRole, Webhook, WebhookKind,
+    AudioFormat, CreateStationInput, DjAccount, Playlist, PlaylistType, RelayProtocol,
+    RemoteRelay, RustCastError, SongHistoryEntry, SongRequestView, StationConfig, StationMount,
+    Track, User, UserRole, Webhook, WebhookKind,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
@@ -83,19 +84,105 @@ struct PlaylistRow {
     name: String,
     is_enabled: bool,
     weight: i32,
+    playlist_type: String,
+    play_per_songs: i32,
+    play_per_minutes: i32,
+    play_per_hour_minute: i32,
+    schedule_start_time: Option<String>,
+    schedule_end_time: Option<String>,
+    schedule_days: String,
+    is_jingle: bool,
     schedule_cron: Option<String>,
     created_at: DateTime<Utc>,
 }
 
 impl From<PlaylistRow> for Playlist {
     fn from(r: PlaylistRow) -> Self {
+        let schedule_days = r
+            .schedule_days
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u8>().ok())
+            .filter(|&d| (1..=7).contains(&d))
+            .collect();
         Self {
             id: r.id as u64,
             station_id: r.station_id as u64,
             name: r.name,
             is_enabled: r.is_enabled,
             weight: r.weight,
+            playlist_type: PlaylistType::from_str_lossy(&r.playlist_type),
+            play_per_songs: r.play_per_songs,
+            play_per_minutes: r.play_per_minutes,
+            play_per_hour_minute: r.play_per_hour_minute,
+            schedule_start_time: r.schedule_start_time,
+            schedule_end_time: r.schedule_end_time,
+            schedule_days,
+            is_jingle: r.is_jingle,
             schedule_cron: r.schedule_cron,
+            created_at: r.created_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct StationMountRow {
+    id: i64,
+    station_id: i64,
+    name: String,
+    mount_path: String,
+    format: String,
+    bitrate_kbps: i32,
+    is_default: bool,
+    is_public: bool,
+    created_at: DateTime<Utc>,
+}
+
+impl From<StationMountRow> for StationMount {
+    fn from(r: StationMountRow) -> Self {
+        Self {
+            id: r.id as u64,
+            station_id: r.station_id as u64,
+            name: r.name,
+            mount_path: r.mount_path,
+            format: AudioFormat::from_str_lossy(&r.format),
+            bitrate_kbps: r.bitrate_kbps.max(32) as u32,
+            is_default: r.is_default,
+            is_public: r.is_public,
+            created_at: r.created_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct RemoteRelayRow {
+    id: i64,
+    station_id: i64,
+    name: String,
+    protocol: String,
+    host: String,
+    port: i32,
+    mount: String,
+    password: String,
+    format: String,
+    bitrate_kbps: i32,
+    is_enabled: bool,
+    created_at: DateTime<Utc>,
+}
+
+impl From<RemoteRelayRow> for RemoteRelay {
+    fn from(r: RemoteRelayRow) -> Self {
+        Self {
+            id: r.id as u64,
+            station_id: r.station_id as u64,
+            name: r.name,
+            protocol: RelayProtocol::from_str_lossy(&r.protocol),
+            host: r.host,
+            port: r.port as u16,
+            mount: r.mount,
+            password: r.password,
+            format: AudioFormat::from_str_lossy(&r.format),
+            bitrate_kbps: r.bitrate_kbps.max(32) as u32,
+            is_enabled: r.is_enabled,
             created_at: r.created_at,
         }
     }
@@ -507,26 +594,56 @@ impl Database {
     }
 
     // -------------------------------------------------------------------------
-    // Playlists
+    // Playlists (Advanced Scheduling)
     // -------------------------------------------------------------------------
 
-    pub async fn create_playlist(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_playlist_advanced(
         &self,
         station_id: u64,
         name: &str,
         weight: i32,
+        playlist_type: PlaylistType,
+        play_per_songs: i32,
+        play_per_minutes: i32,
+        play_per_hour_minute: i32,
+        schedule_start_time: Option<&str>,
+        schedule_end_time: Option<&str>,
+        schedule_days: &[u8],
+        is_jingle: bool,
         schedule_cron: Option<&str>,
     ) -> Result<Playlist, RustCastError> {
+        let days_csv = schedule_days
+            .iter()
+            .filter(|&&d| (1..=7).contains(&d))
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+
         let row = sqlx::query_as::<_, PlaylistRow>(
             r#"
-            INSERT INTO playlists (station_id, name, weight, schedule_cron)
-            VALUES ($1, $2, $3, $4)
-            RETURNING id, station_id, name, is_enabled, weight, schedule_cron, created_at
+            INSERT INTO playlists (
+                station_id, name, weight, playlist_type, play_per_songs, play_per_minutes,
+                play_per_hour_minute, schedule_start_time, schedule_end_time, schedule_days,
+                is_jingle, schedule_cron
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            RETURNING id, station_id, name, is_enabled, weight, playlist_type, play_per_songs,
+                      play_per_minutes, play_per_hour_minute, schedule_start_time, schedule_end_time,
+                      schedule_days, is_jingle, schedule_cron, created_at
             "#,
         )
         .bind(station_id as i64)
         .bind(name)
         .bind(weight)
+        .bind(playlist_type.as_str())
+        .bind(play_per_songs)
+        .bind(play_per_minutes)
+        .bind(play_per_hour_minute)
+        .bind(schedule_start_time)
+        .bind(schedule_end_time)
+        .bind(days_csv)
+        .bind(is_jingle)
         .bind(schedule_cron)
         .fetch_one(&self.pool)
         .await
@@ -538,7 +655,9 @@ impl Database {
     pub async fn list_playlists(&self, station_id: u64) -> Result<Vec<Playlist>, RustCastError> {
         let rows = sqlx::query_as::<_, PlaylistRow>(
             r#"
-            SELECT id, station_id, name, is_enabled, weight, schedule_cron, created_at
+            SELECT id, station_id, name, is_enabled, weight, playlist_type, play_per_songs,
+                   play_per_minutes, play_per_hour_minute, schedule_start_time, schedule_end_time,
+                   schedule_days, is_jingle, schedule_cron, created_at
             FROM playlists
             WHERE station_id = $1
             ORDER BY id ASC
@@ -550,6 +669,20 @@ impl Database {
         .map_err(map_db_err)?;
 
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn delete_playlist(
+        &self,
+        station_id: u64,
+        playlist_id: u64,
+    ) -> Result<bool, RustCastError> {
+        let res = sqlx::query("DELETE FROM playlists WHERE id = $1 AND station_id = $2")
+            .bind(playlist_id as i64)
+            .bind(station_id as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn add_track_to_playlist(
@@ -969,6 +1102,151 @@ impl Database {
         .map_err(map_db_err)?;
 
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-Mount Points
+    // -------------------------------------------------------------------------
+
+    pub async fn create_mount(
+        &self,
+        station_id: u64,
+        name: &str,
+        mount_path: &str,
+        format: AudioFormat,
+        bitrate_kbps: u32,
+        is_default: bool,
+        is_public: bool,
+    ) -> Result<StationMount, RustCastError> {
+        let normalized_mount = if mount_path.starts_with('/') {
+            mount_path.to_string()
+        } else {
+            format!("/{mount_path}")
+        };
+
+        let row = sqlx::query_as::<_, StationMountRow>(
+            r#"
+            INSERT INTO station_mounts (station_id, name, mount_path, format, bitrate_kbps, is_default, is_public)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            RETURNING id, station_id, name, mount_path, format, bitrate_kbps, is_default, is_public, created_at
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(name)
+        .bind(normalized_mount)
+        .bind(format.as_str())
+        .bind(bitrate_kbps as i32)
+        .bind(is_default)
+        .bind(is_public)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.into())
+    }
+
+    pub async fn list_mounts(&self, station_id: u64) -> Result<Vec<StationMount>, RustCastError> {
+        let rows = sqlx::query_as::<_, StationMountRow>(
+            r#"
+            SELECT id, station_id, name, mount_path, format, bitrate_kbps, is_default, is_public, created_at
+            FROM station_mounts
+            WHERE station_id = $1
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(station_id as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn delete_mount(
+        &self,
+        station_id: u64,
+        mount_id: u64,
+    ) -> Result<Option<String>, RustCastError> {
+        let mount_path: Option<String> = sqlx::query_scalar(
+            "DELETE FROM station_mounts WHERE id = $1 AND station_id = $2 RETURNING mount_path",
+        )
+        .bind(mount_id as i64)
+        .bind(station_id as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+        Ok(mount_path)
+    }
+
+    // -------------------------------------------------------------------------
+    // Remote Relays
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_relay(
+        &self,
+        station_id: u64,
+        name: &str,
+        protocol: RelayProtocol,
+        host: &str,
+        port: u16,
+        mount: &str,
+        password: &str,
+        format: AudioFormat,
+        bitrate_kbps: u32,
+    ) -> Result<RemoteRelay, RustCastError> {
+        let row = sqlx::query_as::<_, RemoteRelayRow>(
+            r#"
+            INSERT INTO remote_relays (station_id, name, protocol, host, port, mount, password, format, bitrate_kbps)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            RETURNING id, station_id, name, protocol, host, port, mount, password, format, bitrate_kbps, is_enabled, created_at
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(name)
+        .bind(protocol.as_str())
+        .bind(host)
+        .bind(port as i32)
+        .bind(mount)
+        .bind(password)
+        .bind(format.as_str())
+        .bind(bitrate_kbps as i32)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.into())
+    }
+
+    pub async fn list_relays(&self, station_id: u64) -> Result<Vec<RemoteRelay>, RustCastError> {
+        let rows = sqlx::query_as::<_, RemoteRelayRow>(
+            r#"
+            SELECT id, station_id, name, protocol, host, port, mount, password, format, bitrate_kbps, is_enabled, created_at
+            FROM remote_relays
+            WHERE station_id = $1
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(station_id as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn delete_relay(
+        &self,
+        station_id: u64,
+        relay_id: u64,
+    ) -> Result<bool, RustCastError> {
+        let res = sqlx::query("DELETE FROM remote_relays WHERE id = $1 AND station_id = $2")
+            .bind(relay_id as i64)
+            .bind(station_id as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_err)?;
+        Ok(res.rows_affected() > 0)
     }
 }
 

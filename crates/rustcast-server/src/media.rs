@@ -69,6 +69,33 @@ pub fn extract_metadata(path: &Path) -> ScannedTrack {
     }
 }
 
+/// Extracts the first embedded cover art image `(mime_type, bytes)` from an audio file using `lofty`.
+pub fn extract_album_art(path: &Path) -> Option<(String, Vec<u8>)> {
+    let tagged_file = lofty::read_from_path(path).ok()?;
+    let tag = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag())?;
+    let pic = tag.pictures().first()?;
+    let mime = pic
+        .mime_type()
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_else(|| "image/jpeg".to_string());
+    Some((mime, pic.data().to_vec()))
+}
+
+/// Default SVG cover art placeholder when a track has no embedded picture.
+pub const DEFAULT_COVER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="240" rx="24" fill="url(#g)"/>
+  <circle cx="120" cy="120" r="62" fill="none" stroke="#f8fafc" stroke-width="6" opacity="0.85"/>
+  <circle cx="120" cy="120" r="18" fill="#f8fafc"/>
+</svg>"##;
+
 /// Recursively scans `dir` for supported audio files and extracts their metadata.
 pub fn scan_directory(dir: &Path) -> std::io::Result<Vec<ScannedTrack>> {
     let mut files = Vec::new();

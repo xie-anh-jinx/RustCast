@@ -25,6 +25,8 @@ pub trait AudioEngine: Send + Sync {
     async fn start(&self) -> Result<EngineStatus, RustCastError>;
     async fn stop(&self) -> Result<(), RustCastError>;
     async fn skip(&self) -> Result<(), RustCastError>;
+    /// Pushes a listener-requested audio file path to the engine's priority request queue.
+    async fn enqueue_request(&self, file_path: &str) -> Result<(), RustCastError>;
     fn render_config(&self) -> String;
 }
 

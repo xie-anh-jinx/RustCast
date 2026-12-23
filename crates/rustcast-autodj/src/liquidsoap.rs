@@ -159,11 +159,14 @@ live = input.harbor(
   on_disconnect=on_live_disconnect
 )
 
-# 4. Seamless fallback: Live DJ takes priority over AutoDJ
+# 4. Listener song request queue (pushed via telnet requests_{shortcode}.push <path>)
+requests = request.queue(id="requests_{shortcode}")
+
+# 5. Seamless fallback: Live DJ > Listener Requests > AutoDJ
 radio = fallback(
   id="fallback_{shortcode}",
   track_sensitive=false,
-  [live, autodj, blank()]
+  [live, requests, autodj, blank()]
 )
 
 {crossfade_block}
@@ -349,6 +352,12 @@ impl AudioEngine for LiquidsoapEngine {
         Ok(())
     }
 
+    async fn enqueue_request(&self, file_path: &str) -> Result<(), RustCastError> {
+        let cmd = format!("requests_{}.push {}", self.station.shortcode, file_path);
+        let _ = self.send_telnet_command(&cmd).await?;
+        Ok(())
+    }
+
     fn render_config(&self) -> String {
         render_liquidsoap_script(&self.station, &self.config)
     }
@@ -368,6 +377,7 @@ mod tests {
         assert!(script.contains("auth=authenticate_dj"));
         assert!(script.contains("http://127.0.0.1:8000/api/internal/dj-auth"));
         assert!(script.contains("http://127.0.0.1:8000/api/internal/live"));
+        assert!(script.contains("request.queue(id=\"requests_rustcast\")"));
         assert!(script.contains("output.icecast("));
         assert!(script.contains("%mp3(bitrate=128)"));
         assert!(script.contains("mount=\"/radio.mp3\""));

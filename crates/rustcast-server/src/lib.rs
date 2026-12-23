@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod media;
+pub mod public_ui;
 pub mod state;
 pub mod ui;
 pub mod webhooks;
@@ -18,7 +19,7 @@ use base64::Engine as _;
 use futures_util::StreamExt;
 use rustcast_core::{
     CreateStationInput, DjAccount, EngineStatus, NowPlaying, Playlist, SongHistoryEntry,
-    StationConfig, Track, User, UserRole, Webhook, WebhookKind,
+    SongRequestView, StationConfig, Track, User, UserRole, Webhook, WebhookKind,
 };
 use rustcast_stream::{IcyInterleaver, DEFAULT_ICY_METAINT};
 use serde::{Deserialize, Serialize};
@@ -107,11 +108,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/setup", post(auth_setup))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/me", get(auth_me))
+        // Public radio pages, embed widget, and M3U/PLS downloads (AzuraCast parity)
+        .route("/public/:shortcode", get(public_station_page))
+        .route("/public/:shortcode/embed", get(public_embed_page))
+        .route("/public/:shortcode/playlist.m3u", get(public_playlist_m3u))
+        .route("/public/:shortcode/playlist.pls", get(public_playlist_pls))
         // Public read-only APIs + Real-time SSE (replaces Centrifugo)
         .route("/api/nowplaying", get(nowplaying_all))
         .route("/api/nowplaying/sse", get(nowplaying_sse))
+        .route("/api/nowplaying/azura/:shortcode", get(nowplaying_azura))
         .route("/api/nowplaying/:shortcode", get(nowplaying_single))
         .route("/api/stations", get(list_stations))
+        .route("/api/stations/:shortcode/art/:track_id", get(station_album_art))
+        .route("/api/stations/:shortcode/requests", get(list_requestable_tracks))
+        .route(
+            "/api/stations/:shortcode/requests/:track_id",
+            post(submit_song_request),
+        )
+        .route("/api/stations/:shortcode/queue", get(station_request_queue))
         .route(
             "/api/stations/:shortcode/engine/config",
             get(get_liquidsoap_script),
@@ -308,6 +322,341 @@ async fn nowplaying_single(
         .by_shortcode(&shortcode)
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(mount.now_playing()))
+}
+
+// -----------------------------------------------------------------------------
+// Phase 5: Public Radio Page, Embed Widget, M3U/PLS, Album Art, & Song Requests
+// -----------------------------------------------------------------------------
+
+async fn public_station_page(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Html<String>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Html(public_ui::render_public_station_page(&mount.station)))
+}
+
+async fn public_embed_page(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Html<String>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Html(public_ui::render_embed_player_page(&mount.station)))
+}
+
+fn build_stream_url(headers: &HeaderMap, mount_path: &str) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1:8000");
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("http");
+    format!("{scheme}://{host}{mount_path}")
+}
+
+async fn public_playlist_m3u(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let url = build_stream_url(&headers, &mount.station.mount_path);
+    let body = public_ui::render_stream_m3u(&mount.station, &url);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "audio/x-mpegurl; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"playlist.m3u\"",
+            ),
+        ],
+        body,
+    ))
+}
+
+async fn public_playlist_pls(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let url = build_stream_url(&headers, &mount.station.mount_path);
+    let body = public_ui::render_stream_pls(&mount.station, &url);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "audio/x-scpls; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"playlist.pls\"",
+            ),
+        ],
+        body,
+    ))
+}
+
+async fn station_album_art(
+    State(state): State<AppState>,
+    Path((shortcode, track_id)): Path<(String, u64)>,
+) -> Result<Response, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    if track_id > 0 {
+        let track_path = if let Some(db) = &state.db {
+            db.get_track(mount.station.id, track_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|t| PathBuf::from(t.file_path))
+        } else {
+            None
+        };
+
+        if let Some(path) = track_path {
+            if let Ok(Some((mime, bytes))) =
+                tokio::task::spawn_blocking(move || media::extract_album_art(&path)).await
+            {
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, mime)
+                    .header(header::CACHE_CONTROL, "public, max-age=86400")
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()));
+            }
+        }
+    }
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .body(Body::from(media::DEFAULT_COVER_SVG))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+}
+
+#[derive(Deserialize)]
+struct RequestSearchQuery {
+    q: Option<String>,
+}
+
+async fn list_requestable_tracks(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Query(query): Query<RequestSearchQuery>,
+) -> Result<Json<Vec<Track>>, (StatusCode, Json<ApiError>)> {
+    let Json(mut tracks) = list_media(State(state), Path(shortcode)).await?;
+    if let Some(q) = query.q.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        tracks.retain(|t| {
+            t.title.to_ascii_lowercase().contains(&q)
+                || t.artist.to_ascii_lowercase().contains(&q)
+                || t.album
+                    .as_deref()
+                    .map(|a| a.to_ascii_lowercase().contains(&q))
+                    .unwrap_or(false)
+        });
+    }
+    Ok(Json(tracks))
+}
+
+#[derive(Serialize)]
+struct RequestSubmitResponse {
+    ok: bool,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request: Option<SongRequestView>,
+}
+
+async fn submit_song_request(
+    State(state): State<AppState>,
+    Path((shortcode, track_id)): Path<(String, u64)>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<RequestSubmitResponse>), (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let requester_ip = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .unwrap_or("local")
+        .to_string();
+
+    // Resolve track from DB or directory scan fallback
+    let track = if let Some(db) = &state.db {
+        // Cooldown: max 1 request per IP every 60 seconds
+        let recent = db
+            .count_recent_requests_by_ip(mount.station.id, &requester_ip, 60)
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if recent > 0 {
+            return Err(err_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                "please wait 60 seconds between song requests",
+            ));
+        }
+
+        if db
+            .has_pending_request_for_track(mount.station.id, track_id)
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            return Err(err_resp(
+                StatusCode::CONFLICT,
+                "this track is already in the request queue",
+            ));
+        }
+
+        db.get_track(mount.station.id, track_id)
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("track {track_id} not found")))?
+    } else {
+        let Json(tracks) = list_media(State(state.clone()), Path(shortcode.clone())).await?;
+        tracks
+            .into_iter()
+            .find(|t| t.id == track_id)
+            .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("track {track_id} not found")))?
+    };
+
+    let mut status_label = "queued";
+    if let Some(engine) = state.engine(&shortcode) {
+        if engine.enqueue_request(&track.file_path).await.is_ok() {
+            status_label = "pushed";
+        }
+    }
+
+    let saved = if let Some(db) = &state.db {
+        Some(
+            db.create_song_request(mount.station.id, track.id, &requester_ip, status_label)
+                .await
+                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(RequestSubmitResponse {
+            ok: true,
+            message: format!(
+                "Requested \"{} - {}\" ({status_label})",
+                track.artist, track.title
+            ),
+            request: saved,
+        }),
+    ))
+}
+
+async fn station_request_queue(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<SongRequestView>>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let Some(db) = &state.db else {
+        return Ok(Json(vec![]));
+    };
+
+    let queue = db
+        .list_pending_requests(mount.station.id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(queue))
+}
+
+#[derive(Serialize)]
+struct AzuraListeners {
+    total: usize,
+    unique: usize,
+    current: usize,
+}
+
+#[derive(Serialize)]
+struct AzuraLive {
+    is_live: bool,
+    streamer_name: String,
+}
+
+#[derive(Serialize)]
+struct AzuraNowPlayingResponse {
+    station: StationConfig,
+    listeners: AzuraListeners,
+    live: AzuraLive,
+    now_playing: NowPlaying,
+    playing_next: Option<SongRequestView>,
+    song_history: Vec<SongHistoryEntry>,
+    is_online: bool,
+}
+
+/// AzuraCast-compatible rich NowPlaying JSON endpoint (`/api/nowplaying/azura/:shortcode`).
+async fn nowplaying_azura(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<AzuraNowPlayingResponse>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let np = mount.now_playing();
+
+    let (playing_next, song_history) = if let Some(db) = &state.db {
+        let next = db
+            .list_pending_requests(mount.station.id)
+            .await
+            .ok()
+            .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) });
+        let hist = db
+            .recent_song_history(mount.station.id, 10)
+            .await
+            .unwrap_or_default();
+        (next, hist)
+    } else {
+        (None, vec![])
+    };
+
+    Ok(Json(AzuraNowPlayingResponse {
+        station: mount.station.clone(),
+        listeners: AzuraListeners {
+            total: np.listener_count,
+            unique: np.listener_count,
+            current: np.listener_count,
+        },
+        live: AzuraLive {
+            is_live: np.is_live,
+            streamer_name: if np.is_live {
+                "Live DJ".to_string()
+            } else {
+                String::new()
+            },
+        },
+        is_online: np.is_online,
+        now_playing: np,
+        playing_next,
+        song_history,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1573,5 +1922,42 @@ mod tests {
         let mut resp2 = String::new();
         tcp2.read_to_string(&mut resp2).await.unwrap();
         assert!(resp2.contains("201 Created"));
+    }
+
+    #[tokio::test]
+    async fn public_pages_m3u_pls_art_and_azura_nowplaying_work() {
+        let station = StationConfig::default_station();
+        let state = AppState::new(
+            None,
+            vec![station],
+            LiquidsoapConfig::default(),
+            state::EngineKind::Native,
+            "test-secret".into(),
+            false,
+        );
+        let app = build_router(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        for (path, expected) in [
+            ("/public/rustcast", "Request a Song"),
+            ("/public/rustcast/embed", "Embed Player"),
+            ("/public/rustcast/playlist.m3u", "#EXTM3U"),
+            ("/public/rustcast/playlist.pls", "[playlist]"),
+            ("/api/stations/rustcast/art/0", "<svg"),
+            ("/api/nowplaying/azura/rustcast", "\"playing_next\""),
+        ] {
+            let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!("GET {path} HTTP/1.1\r\nHost: localhost:8000\r\nConnection: close\r\n\r\n");
+            tcp.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            tcp.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.contains("200 OK"), "failed 200 OK for {path}: {resp}");
+            assert!(resp.contains(expected), "missing '{expected}' in {path}");
+        }
     }
 }

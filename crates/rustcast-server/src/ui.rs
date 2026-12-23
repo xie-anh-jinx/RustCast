@@ -113,6 +113,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <button onclick="controlEngine('stop')">Stop Engine</button>
         <button onclick="controlEngine('skip')">Skip Track</button>
         <button onclick="toggleScript()">View Config</button>
+        <button onclick="window.open(`/public/${currentShortcode}`, '_blank')">Public Radio Page</button>
       </div>
       <div id="toast"></div>
       <pre id="liq-script"></pre>

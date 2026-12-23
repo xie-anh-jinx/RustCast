@@ -242,6 +242,21 @@ pub struct Webhook {
     pub created_at: DateTime<Utc>,
 }
 
+/// Listener song request queued for a station.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SongRequestView {
+    pub id: u64,
+    pub station_id: u64,
+    pub track_id: u64,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub file_path: String,
+    pub duration_secs: u64,
+    pub status: String,
+    pub requested_at: DateTime<Utc>,
+}
+
 /// Real-time "Now Playing" snapshot for a station.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NowPlaying {

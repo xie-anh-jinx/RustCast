@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use rustcast_core::{EngineStatus, RustCastError, StationConfig};
 use rustcast_stream::MountState;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,6 +94,7 @@ struct RunningTask {
 pub struct NativePassthroughEngine {
     station: StationConfig,
     mount: Arc<MountState>,
+    request_queue: Arc<Mutex<VecDeque<PathBuf>>>,
     task: Mutex<Option<RunningTask>>,
 }
 
@@ -101,6 +103,7 @@ impl NativePassthroughEngine {
         Self {
             station,
             mount,
+            request_queue: Arc::new(Mutex::new(VecDeque::new())),
             task: Mutex::new(None),
         }
     }
@@ -143,6 +146,7 @@ impl AudioEngine for NativePassthroughEngine {
 
         let station = self.station.clone();
         let mount = Arc::clone(&self.mount);
+        let request_queue = Arc::clone(&self.request_queue);
 
         let bytes_per_sec = ((station.bitrate_kbps.max(32) as u64) * 1000 / 8).max(4000);
         let chunk_duration_ms = ((STREAM_CHUNK_BYTES as u64) * 1000 / bytes_per_sec).max(10);
@@ -179,10 +183,16 @@ impl AudioEngine for NativePassthroughEngine {
                     continue;
                 }
 
-                for file in files {
+                for auto_file in files {
                     if *stop_rx.borrow() {
                         break 'outer;
                     }
+
+                    // Priority: play queued listener request before next AutoDJ track.
+                    let file = {
+                        let mut q = request_queue.lock().await;
+                        q.pop_front().unwrap_or(auto_file)
+                    };
 
                     let Ok(raw) = tokio::fs::read(&file).await else {
                         warn!(file = %file.display(), "failed to read MP3 file");
@@ -260,6 +270,13 @@ impl AudioEngine for NativePassthroughEngine {
             .send(())
             .await
             .map_err(|e| RustCastError::Engine(format!("failed to send skip signal: {e}")))
+    }
+
+    async fn enqueue_request(&self, file_path: &str) -> Result<(), RustCastError> {
+        let path = PathBuf::from(file_path);
+        self.request_queue.lock().await.push_back(path);
+        info!(station = %self.station.shortcode, file = file_path, "queued listener request in NativePassthroughEngine");
+        Ok(())
     }
 
     fn render_config(&self) -> String {

@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use rustcast_core::{
     AudioFormat, CreateStationInput, DjAccount, Playlist, RustCastError, SongHistoryEntry,
-    StationConfig, Track, User, UserRole, Webhook, WebhookKind,
+    SongRequestView, StationConfig, Track, User, UserRole, Webhook, WebhookKind,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
@@ -184,6 +184,37 @@ struct WebhookRow {
     events: String,
     is_enabled: bool,
     created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, FromRow)]
+struct SongRequestRow {
+    id: i64,
+    station_id: i64,
+    track_id: i64,
+    title: String,
+    artist: String,
+    album: Option<String>,
+    file_path: String,
+    duration_secs: i64,
+    status: String,
+    requested_at: DateTime<Utc>,
+}
+
+impl From<SongRequestRow> for SongRequestView {
+    fn from(r: SongRequestRow) -> Self {
+        Self {
+            id: r.id as u64,
+            station_id: r.station_id as u64,
+            track_id: r.track_id as u64,
+            title: r.title,
+            artist: r.artist,
+            album: r.album,
+            file_path: r.file_path,
+            duration_secs: r.duration_secs.max(0) as u64,
+            status: r.status,
+            requested_at: r.requested_at,
+        }
+    }
 }
 
 impl From<WebhookRow> for Webhook {
@@ -452,6 +483,27 @@ impl Database {
             .await
             .map_err(map_db_err)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn get_track(
+        &self,
+        station_id: u64,
+        track_id: u64,
+    ) -> Result<Option<Track>, RustCastError> {
+        let row = sqlx::query_as::<_, TrackRow>(
+            r#"
+            SELECT id, station_id, title, artist, album, file_path, duration_secs
+            FROM tracks
+            WHERE id = $1 AND station_id = $2
+            "#,
+        )
+        .bind(track_id as i64)
+        .bind(station_id as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(Into::into))
     }
 
     // -------------------------------------------------------------------------
@@ -816,6 +868,107 @@ impl Database {
             .await
             .map_err(map_db_err)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Listener Song Requests
+    // -------------------------------------------------------------------------
+
+    pub async fn count_recent_requests_by_ip(
+        &self,
+        station_id: u64,
+        requester_ip: &str,
+        within_secs: i64,
+    ) -> Result<i64, RustCastError> {
+        sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM song_requests
+            WHERE station_id = $1
+              AND requester_ip = $2
+              AND requested_at > NOW() - ($3 * INTERVAL '1 second')
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(requester_ip)
+        .bind(within_secs)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)
+    }
+
+    pub async fn has_pending_request_for_track(
+        &self,
+        station_id: u64,
+        track_id: u64,
+    ) -> Result<bool, RustCastError> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM song_requests
+            WHERE station_id = $1 AND track_id = $2 AND status IN ('queued', 'pushed')
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(track_id as i64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+        Ok(count > 0)
+    }
+
+    pub async fn create_song_request(
+        &self,
+        station_id: u64,
+        track_id: u64,
+        requester_ip: &str,
+        status: &str,
+    ) -> Result<SongRequestView, RustCastError> {
+        let row = sqlx::query_as::<_, SongRequestRow>(
+            r#"
+            WITH inserted AS (
+                INSERT INTO song_requests (station_id, track_id, requester_ip, status)
+                VALUES ($1, $2, $3, $4)
+                RETURNING id, station_id, track_id, status, requested_at
+            )
+            SELECT i.id, i.station_id, i.track_id, t.title, t.artist, t.album,
+                   t.file_path, t.duration_secs, i.status, i.requested_at
+            FROM inserted i
+            INNER JOIN tracks t ON t.id = i.track_id
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(track_id as i64)
+        .bind(requester_ip)
+        .bind(status)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.into())
+    }
+
+    pub async fn list_pending_requests(
+        &self,
+        station_id: u64,
+    ) -> Result<Vec<SongRequestView>, RustCastError> {
+        let rows = sqlx::query_as::<_, SongRequestRow>(
+            r#"
+            SELECT r.id, r.station_id, r.track_id, t.title, t.artist, t.album,
+                   t.file_path, t.duration_secs, r.status, r.requested_at
+            FROM song_requests r
+            INNER JOIN tracks t ON t.id = r.track_id
+            WHERE r.station_id = $1 AND r.status IN ('queued', 'pushed')
+            ORDER BY r.requested_at ASC
+            LIMIT 50
+            "#,
+        )
+        .bind(station_id as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 }
 

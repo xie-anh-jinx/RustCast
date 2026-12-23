@@ -1,17 +1,8 @@
 # RustCast
 
-**RustCast** adalah alternatif ringan dan modern untuk [AzuraCast](https://github.com/azuracast/azuracast) yang dibangun dengan **Rust** + **Liquidsoap** (Opsi 2: Rust menggantikan Nginx, PHP-FPM/Slim/Doctrine, MariaDB, Redis, Centrifugo, SFTPGo, dan Icecast2; sementara Liquidsoap fokus menangani AutoDJ & audio DSP).
+**RustCast** adalah alternatif ringan dan modern untuk [AzuraCast](https://github.com/azuracast/azuracast) yang dibangun dengan **Rust** + **PostgreSQL** + **Liquidsoap**.
 
-## Kenapa RustCast?
-
-| Aspek | AzuraCast | RustCast (Rust Core + Liquidsoap) |
-| :--- | :--- | :--- |
-| **Stack** | Nginx + PHP + MariaDB + Redis + Centrifugo + SFTPGo + Liquidsoap + Icecast2 | **Single binary Rust** (`axum` + `tokio`) + **Liquidsoap** |
-| **Estimasi RAM (1 stasiun)** | ~1.2 – 2.5 GB (min 2 GB) | **~120 – 250 MB** (atau ~15 – 40 MB tanpa Liquidsoap) |
-| **Real-time NowPlaying** | Centrifugo (service terpisah) | Built-in **SSE** (`/api/nowplaying/sse`) |
-| **Streaming Server** | Icecast2 terpisah | Built-in **HTTP/ICY** ingest (`PUT`) & listener fan-out (`GET`) |
-
-Lihat analisis lengkap arsitektur di [docs/architecture.md](docs/architecture.md).
+Rust menggantikan Nginx, PHP-FPM/Slim/Doctrine, MariaDB, Redis, Centrifugo, SFTPGo, dan Icecast2 menjadi satu binary async (`axum` + `tokio` + `sqlx`), sementara Liquidsoap fokus menangani AutoDJ & audio DSP.
 
 ## Struktur Workspace
 
@@ -19,49 +10,50 @@ Lihat analisis lengkap arsitektur di [docs/architecture.md](docs/architecture.md
 RustCast/
 ├── Cargo.toml
 ├── rust-toolchain.toml        # Menggunakan Rust stable
+├── docker-compose.yml         # PostgreSQL 16 siap pakai
+├── .env.example               # Contoh konfigurasi environment
 ├── docs/
 │   └── architecture.md        # Studi AzuraCast & desain arsitektur RustCast
 └── crates/
-    ├── rustcast-core/         # Model domain (StationConfig, AudioFormat, NowPlaying, EngineStatus)
+    ├── rustcast-core/         # Model domain (StationConfig, Track, Playlist, SongHistory, NowPlaying)
+    ├── rustcast-db/           # PostgreSQL pool, embedded SQL migrations, & repository (`sqlx`)
     ├── rustcast-autodj/       # Pluggable AudioEngine trait + Liquidsoap 2.x generator & process manager
-    ├── rustcast-stream/       # Zero-copy MountHub fan-out & ICY metadata interleaver
-    └── rustcast-server/       # Axum HTTP API, SSE NowPlaying, Web Player UI, & Icecast-compatible mount
+    ├── rustcast-stream/       # Dynamic MountHub zero-copy fan-out & ICY metadata interleaver
+    └── rustcast-server/       # Axum REST API, Media scanner/upload (`lofty`), SSE, Web UI, & ICY mount
 ```
 
-## Menjalankan RustCast (Phase 1 MVP)
+## Menjalankan RustCast (Phase 2 — PostgreSQL)
 
+### 1. Jalankan PostgreSQL
 ```bash
-# Jalankan unit & integration tests
+docker compose up -d postgres
+```
+Atau gunakan instance PostgreSQL Anda sendiri lalu set `DATABASE_URL`.
+
+### 2. Jalankan Test & Server
+```bash
 cargo test
 
-# Jalankan server RustCast di http://127.0.0.1:8000
+export DATABASE_URL="postgres://rustcast:rustcast@127.0.0.1:5432/rustcast"
 cargo run -p rustcast-server
 ```
+Saat pertama kali berjalan dengan `DATABASE_URL`, RustCast otomatis menjalankan migrasi PostgreSQL (`stations`, `tracks`, `playlists`, `playlist_tracks`, `song_history`) dan membuat stasiun default bila database masih kosong.
 
-Buka `http://127.0.0.1:8000` di browser untuk melihat Web Player, status live via SSE, preview skrip `radio.liq`, serta kontrol Start/Stop/Skip Liquidsoap.
+Buka `http://127.0.0.1:8000` di browser untuk mengakses Web Player, pemilih multi-stasiun, Media Library (Upload & Scan), serta kontrol Liquidsoap.
 
-### Konfigurasi Environment (Opsional)
-- `RUSTCAST_BIND` (default: `0.0.0.0:8000`)
-- `RUSTCAST_MEDIA_DIR` (default: `media/rustcast`)
-- `RUSTCAST_SOURCE_PASSWORD` (default: `rustcast-source-secret`)
-- `RUSTCAST_LIQUIDSOAP_BIN` (default: `liquidsoap`)
-- `RUSTCAST_AUTO_START` (`true` / `1` untuk auto-start Liquidsoap saat server jalan)
-
-### Endpoint Utama Phase 1
-- `GET /` — Embedded HTML5 Web Player & Station Control Panel
-- `GET /radio.mp3` — Audio stream untuk pendengar (mendukung header `Icy-MetaData: 1`)
-- `PUT /radio.mp3` — Icecast-compatible source ingest (HTTP Basic Auth, dipakai oleh Liquidsoap `output.icecast`)
-- `GET /api/nowplaying` — JSON NowPlaying semua stasiun
-- `GET /api/nowplaying/sse` — Real-time Server-Sent Events NowPlaying
-- `GET /api/stations` — Daftar stasiun & status engine Liquidsoap
-- `GET /api/stations/:shortcode/liquidsoap/script` — Lihat skrip `radio.liq` hasil generate
-- `POST /api/stations/:shortcode/liquidsoap/{start,stop,skip}` — Kontrol proses Liquidsoap
-- `POST /api/internal/metadata` — Webhook metadata dari Liquidsoap `radio.on_metadata`
-- `GET /admin/metadata` — Endpoint kompatibel Icecast2 (`?mount=/radio.mp3&song=...`)
+### Endpoint Utama
+- **UI & Health**: `GET /`, `GET /health`
+- **Streaming (Icecast-compatible)**: `GET /:mount` (support `Icy-MetaData: 1`), `PUT /:mount` (Basic Auth)
+- **NowPlaying & Real-Time SSE**: `GET /api/nowplaying`, `GET /api/nowplaying/:shortcode`, `GET /api/nowplaying/sse`
+- **Multi-Station CRUD**: `GET /api/stations`, `POST /api/stations`, `DELETE /api/stations/:shortcode`
+- **Liquidsoap Controls**: `GET /api/stations/:shortcode/liquidsoap/script`, `POST /api/stations/:shortcode/liquidsoap/{start,stop,skip}`
+- **Media Library**: `GET /api/stations/:shortcode/media`, `POST /api/stations/:shortcode/media/upload`, `POST /api/stations/:shortcode/media/scan`, `DELETE /api/stations/:shortcode/media/:track_id`
+- **Playlists**: `GET|POST /api/stations/:shortcode/playlists`, `GET|POST /api/stations/:shortcode/playlists/:playlist_id/tracks`
+- **History & Metadata**: `GET /api/stations/:shortcode/history`, `POST /api/internal/metadata`, `GET /admin/metadata`
 
 ## Roadmap
 
 - [x] **Phase 1 — Core Streaming, SSE & Liquidsoap Engine**: Pluggable `AudioEngine` trait, generator `radio.liq` + process manager + telnet skip, HTTP/ICY ingest & zero-copy fan-out, API NowPlaying + SSE, Web Player UI.
-- [ ] **Phase 2 — Persistence & Media Library**: `sqlx` (SQLite/PostgreSQL), multi-station CRUD, upload & scan metadata audio (`lofty`), playlist terjadwal.
-- [ ] **Phase 3 — Auth, DJ Accounts & Webhooks**: Login admin/DJ, manajemen akun Live DJ Harbor, webhook Discord/Slack, riwayat lagu.
+- [x] **Phase 2 — PostgreSQL Persistence & Media Library**: `rustcast-db` (`sqlx` + PostgreSQL migrations), multi-station CRUD dinamis, upload & scan metadata audio (`lofty`), playlists, dan `song_history`.
+- [ ] **Phase 3 — Auth, DJ Accounts & Webhooks**: Login admin/DJ (JWT/session), manajemen akun Live DJ Harbor di PostgreSQL, webhook Discord/Slack, dan penjadwalan playlist ke Liquidsoap.
 - [ ] **Phase 4 — Native Rust Passthrough/Mixer Engine (Opsional)**: Backend `AudioEngine` kedua berbasis Rust murni untuk VPS ultra-kecil tanpa Liquidsoap.

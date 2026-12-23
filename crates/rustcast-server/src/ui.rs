@@ -1,4 +1,4 @@
-//! Embedded lightweight HTML5 Web Player and Station Control Panel.
+//! Embedded lightweight HTML5 Web Player, Multi-Station Manager, and Media Library UI.
 
 pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
@@ -23,13 +23,14 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
       background: var(--bg);
       color: var(--text);
-      padding: 2rem 1rem;
+      padding: 1.5rem 1rem 3rem;
     }
-    .container { max-width: 820px; margin: 0 auto; }
-    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem; }
+    .container { max-width: 960px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.25rem; flex-wrap: wrap; gap: 0.75rem; }
     h1 { margin: 0; font-size: 1.6rem; color: var(--accent); }
+    h2 { margin: 0 0 0.75rem; font-size: 1.05rem; }
     .badge {
-      display: inline-block; padding: 0.2rem 0.6rem; border-radius: 999px;
+      display: inline-block; padding: 0.2rem 0.65rem; border-radius: 999px;
       font-size: 0.78rem; font-weight: 600; background: #334155; color: var(--text);
     }
     .badge.online { background: rgba(34, 197, 94, 0.2); color: var(--green); }
@@ -38,30 +39,42 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       background: var(--card); border: 1px solid var(--border);
       border-radius: 12px; padding: 1.25rem; margin-bottom: 1rem;
     }
-    .row { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; }
+    .row { display: flex; gap: 0.65rem; flex-wrap: wrap; align-items: center; }
     .between { justify-content: space-between; }
-    .muted { color: var(--muted); font-size: 0.9rem; }
+    .muted { color: var(--muted); font-size: 0.88rem; }
     .now-playing { font-size: 1.25rem; font-weight: 700; margin: 0.5rem 0; }
     audio { width: 100%; margin: 0.75rem 0; }
+    select, input[type="text"], input[type="number"] {
+      background: #0f172a; color: var(--text); border: 1px solid var(--border);
+      padding: 0.45rem 0.7rem; border-radius: 8px; font-size: 0.9rem;
+    }
     button {
       background: #334155; color: var(--text); border: 1px solid #475569;
-      padding: 0.5rem 0.9rem; border-radius: 8px; cursor: pointer; font-weight: 600;
+      padding: 0.48rem 0.85rem; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 0.88rem;
     }
     button:hover { background: #475569; }
     button.primary { background: var(--accent); border-color: var(--accent); color: #0f172a; }
     pre {
       background: #020617; border: 1px solid var(--border); border-radius: 8px;
-      padding: 1rem; overflow-x: auto; font-size: 0.82rem; color: #e2e8f0;
+      padding: 1rem; overflow-x: auto; font-size: 0.8rem; color: #e2e8f0;
       display: none;
     }
-    #toast { margin-top: 0.75rem; font-size: 0.85rem; color: var(--muted); }
+    table { width: 100%; border-collapse: collapse; margin-top: 0.75rem; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 0.5rem 0.4rem; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    #toast { margin-top: 0.75rem; font-size: 0.85rem; color: var(--accent); min-height: 1.2rem; }
   </style>
 </head>
 <body>
   <div class="container">
     <header>
-      <h1>RustCast</h1>
-      <span class="badge">Rust Core + Liquidsoap</span>
+      <div class="row">
+        <h1>RustCast</h1>
+        <span class="badge" id="db-badge">Checking DB...</span>
+      </div>
+      <div class="row">
+        <select id="station-select" onchange="selectStation(this.value)"></select>
+      </div>
     </header>
 
     <div class="card">
@@ -88,13 +101,51 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       <div id="toast"></div>
       <pre id="liq-script"></pre>
     </div>
+
+    <div class="card">
+      <div class="row between">
+        <h2>Media Library</h2>
+        <div class="row">
+          <input type="file" id="media-file" accept=".mp3,.flac,.ogg,.opus,.m4a,.aac,.wav" multiple />
+          <button class="primary" onclick="uploadMedia()">Upload Audio</button>
+          <button onclick="scanMedia()">Scan Folder</button>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Artist</th><th>Title</th><th>Duration</th><th>File</th></tr>
+        </thead>
+        <tbody id="media-rows">
+          <tr><td colspan="4" class="muted">No tracks indexed yet.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>Create New Station</h2>
+      <div class="row">
+        <input type="text" id="new-name" placeholder="Station Name (e.g. LoFi Radio)" />
+        <input type="text" id="new-shortcode" placeholder="Shortcode (e.g. lofi)" />
+        <input type="number" id="new-bitrate" value="128" min="32" max="320" style="width:90px" />
+        <button class="primary" onclick="createStation()">Create Station</button>
+      </div>
+    </div>
   </div>
 
   <script>
     let currentShortcode = 'rustcast';
+    let sse = null;
+
+    function toast(msg) { document.getElementById('toast').textContent = msg; }
+
+    function formatDur(secs) {
+      if (!secs) return '-';
+      const m = Math.floor(secs / 60);
+      const s = String(secs % 60).padStart(2, '0');
+      return `${m}:${s}`;
+    }
 
     function renderNowPlaying(np) {
-      currentShortcode = np.shortcode;
       document.getElementById('station-name').textContent = np.station_name;
       document.getElementById('station-mount').textContent = np.mount_path;
       document.getElementById('now-playing').textContent = np.stream_title || np.station_name;
@@ -102,42 +153,126 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const st = document.getElementById('stream-status');
       st.textContent = np.is_online ? (np.is_live ? 'Live DJ' : 'Online (AutoDJ)') : 'Offline';
       st.className = 'badge ' + (np.is_online ? 'online' : 'offline');
+      const player = document.getElementById('player');
+      if (player.getAttribute('src') !== np.mount_path) {
+        player.setAttribute('src', np.mount_path);
+      }
     }
 
-    async function loadInitial() {
-      const res = await fetch('/api/nowplaying');
+    async function loadHealth() {
+      const res = await fetch('/health');
+      const data = await res.json();
+      document.getElementById('db-badge').textContent = `DB: ${data.database}`;
+    }
+
+    async function loadStations() {
+      const res = await fetch('/api/stations');
       const list = await res.json();
-      if (list.length > 0) renderNowPlaying(list[0]);
+      const sel = document.getElementById('station-select');
+      sel.innerHTML = '';
+      list.forEach((item) => {
+        const opt = document.createElement('option');
+        opt.value = item.station.shortcode;
+        opt.textContent = `${item.station.name} (${item.station.mount_path})`;
+        sel.appendChild(opt);
+      });
+      if (list.length > 0) {
+        if (!list.some((i) => i.station.shortcode === currentShortcode)) {
+          currentShortcode = list[0].station.shortcode;
+        }
+        sel.value = currentShortcode;
+        selectStation(currentShortcode);
+      }
     }
 
-    function connectSSE() {
-      const es = new EventSource('/api/nowplaying/sse');
-      es.onmessage = (ev) => {
+    function selectStation(shortcode) {
+      currentShortcode = shortcode;
+      document.getElementById('liq-script').style.display = 'none';
+      if (sse) sse.close();
+      sse = new EventSource(`/api/nowplaying/sse?station=${encodeURIComponent(shortcode)}`);
+      sse.onmessage = (ev) => {
         try { renderNowPlaying(JSON.parse(ev.data)); } catch (_) {}
       };
+      loadMedia();
+    }
+
+    async function loadMedia() {
+      const res = await fetch(`/api/stations/${currentShortcode}/media`);
+      const tracks = await res.json();
+      const tbody = document.getElementById('media-rows');
+      if (!tracks.length) {
+        tbody.innerHTML = '<tr><td colspan="4" class="muted">No tracks indexed yet.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = tracks.map((t) =>
+        `<tr><td>${t.artist}</td><td>${t.title}</td><td>${formatDur(t.duration_secs)}</td><td class="muted">${t.file_path}</td></tr>`
+      ).join('');
+    }
+
+    async function scanMedia() {
+      toast('Scanning media directory...');
+      const res = await fetch(`/api/stations/${currentShortcode}/media/scan`, { method: 'POST' });
+      const data = await res.json();
+      toast(`Scanned ${data.scanned ?? 0} audio files.`);
+      loadMedia();
+    }
+
+    async function uploadMedia() {
+      const input = document.getElementById('media-file');
+      if (!input.files.length) { toast('Select at least one audio file first.'); return; }
+      const form = new FormData();
+      for (const file of input.files) form.append('file', file);
+      toast('Uploading audio...');
+      const res = await fetch(`/api/stations/${currentShortcode}/media/upload`, { method: 'POST', body: form });
+      const data = await res.json();
+      if (res.ok) {
+        toast(`Uploaded ${data.length} track(s).`);
+        input.value = '';
+        loadMedia();
+      } else {
+        toast(data.error || 'Upload failed');
+      }
+    }
+
+    async function createStation() {
+      const name = document.getElementById('new-name').value.trim();
+      const shortcode = document.getElementById('new-shortcode').value.trim();
+      const bitrate_kbps = parseInt(document.getElementById('new-bitrate').value, 10) || 128;
+      if (!name || !shortcode) { toast('Name and shortcode are required.'); return; }
+      const res = await fetch('/api/stations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, shortcode, bitrate_kbps }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        toast(`Created station "${data.name}" (${data.mount_path})`);
+        document.getElementById('new-name').value = '';
+        document.getElementById('new-shortcode').value = '';
+        currentShortcode = data.shortcode;
+        loadStations();
+      } else {
+        toast(data.error || 'Failed to create station');
+      }
     }
 
     async function controlEngine(action) {
-      const toast = document.getElementById('toast');
-      toast.textContent = `Running ${action}...`;
+      toast(`Running ${action}...`);
       const res = await fetch(`/api/stations/${currentShortcode}/liquidsoap/${action}`, { method: 'POST' });
       const data = await res.json();
-      toast.textContent = data.message || JSON.stringify(data);
+      toast(data.message || JSON.stringify(data));
     }
 
     async function toggleScript() {
       const pre = document.getElementById('liq-script');
-      if (pre.style.display === 'block') {
-        pre.style.display = 'none';
-        return;
-      }
+      if (pre.style.display === 'block') { pre.style.display = 'none'; return; }
       const res = await fetch(`/api/stations/${currentShortcode}/liquidsoap/script`);
       pre.textContent = await res.text();
       pre.style.display = 'block';
     }
 
-    loadInitial();
-    connectSSE();
+    loadHealth();
+    loadStations();
   </script>
 </body>
 </html>

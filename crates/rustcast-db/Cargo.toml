@@ -1,0 +1,13 @@
+[package]
+name = "rustcast-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+rustcast-core = { path = "../rustcast-core" }
+serde.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

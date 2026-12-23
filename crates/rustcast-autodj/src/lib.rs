@@ -60,6 +60,7 @@ mod tests {
         let mut queue = AutoDjQueue::new();
         queue.enqueue(Track {
             id: 1,
+            station_id: 1,
             title: "First".into(),
             artist: "Artist A".into(),
             album: None,
@@ -68,6 +69,7 @@ mod tests {
         });
         queue.enqueue(Track {
             id: 2,
+            station_id: 1,
             title: "Second".into(),
             artist: "Artist B".into(),
             album: None,

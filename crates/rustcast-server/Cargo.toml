@@ -10,8 +10,10 @@ base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
+lofty.workspace = true
 rustcast-autodj = { path = "../rustcast-autodj" }
 rustcast-core = { path = "../rustcast-core" }
+rustcast-db = { path = "../rustcast-db" }
 rustcast-stream = { path = "../rustcast-stream" }
 serde.workspace = true
 serde_json.workspace = true

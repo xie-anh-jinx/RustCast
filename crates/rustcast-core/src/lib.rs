@@ -15,6 +15,26 @@ pub enum AudioFormat {
 }
 
 impl AudioFormat {
+    /// Canonical lowercase string stored in PostgreSQL.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::Aac => "aac",
+            Self::Ogg => "ogg",
+            Self::Opus => "opus",
+        }
+    }
+
+    /// Parses a format string, defaulting to `Mp3` if unknown.
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "aac" => Self::Aac,
+            "ogg" | "vorbis" => Self::Ogg,
+            "opus" => Self::Opus,
+            _ => Self::Mp3,
+        }
+    }
+
     /// MIME type sent to HTTP/ICY listeners.
     pub fn content_type(self) -> &'static str {
         match self {
@@ -29,7 +49,9 @@ impl AudioFormat {
     pub fn liquidsoap_encoder(self, bitrate_kbps: u32) -> String {
         match self {
             Self::Mp3 => format!("%mp3(bitrate={bitrate_kbps})"),
-            Self::Aac => format!("%ffmpeg(format=\"adts\", %audio(codec=\"aac\", b=\"{bitrate_kbps}k\"))"),
+            Self::Aac => {
+                format!("%ffmpeg(format=\"adts\", %audio(codec=\"aac\", b=\"{bitrate_kbps}k\"))")
+            }
             Self::Ogg => format!("%vorbis.cbr(bitrate={bitrate_kbps})"),
             Self::Opus => format!("%opus(bitrate={bitrate_kbps})"),
         }
@@ -77,15 +99,59 @@ impl StationConfig {
     }
 }
 
+/// Payload for creating a new station via REST API.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateStationInput {
+    pub name: String,
+    pub shortcode: String,
+    #[serde(default)]
+    pub description: String,
+    pub mount_path: Option<String>,
+    pub format: Option<AudioFormat>,
+    pub bitrate_kbps: Option<u32>,
+    pub media_dir: Option<String>,
+    pub source_password: Option<String>,
+    pub harbor_port: Option<u16>,
+    pub harbor_password: Option<String>,
+    pub telnet_port: Option<u16>,
+    pub crossfade_secs: Option<f32>,
+}
+
 /// Represents an audio media track in the station library.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
     pub id: u64,
+    pub station_id: u64,
     pub title: String,
     pub artist: String,
     pub album: Option<String>,
     pub file_path: String,
     pub duration_secs: u64,
+}
+
+/// Represents a playlist belonging to a station.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Playlist {
+    pub id: u64,
+    pub station_id: u64,
+    pub name: String,
+    pub is_enabled: bool,
+    pub weight: i32,
+    pub schedule_cron: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Historical playback entry for a station.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SongHistoryEntry {
+    pub id: u64,
+    pub station_id: u64,
+    pub stream_title: String,
+    pub artist: Option<String>,
+    pub title: Option<String>,
+    pub is_live: bool,
+    pub listeners: i32,
+    pub played_at: DateTime<Utc>,
 }
 
 /// Real-time "Now Playing" snapshot for a station.
@@ -124,6 +190,9 @@ pub enum RustCastError {
 
     #[error("audio engine error: {0}")]
     Engine(String),
+
+    #[error("database error: {0}")]
+    Database(String),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

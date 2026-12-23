@@ -173,18 +173,36 @@ impl Drop for ListenerSubscription {
     }
 }
 
-/// Registry of mounts managed by a RustCast instance.
+/// Dynamic registry of mounts managed by a RustCast instance.
 #[derive(Clone, Default)]
 pub struct MountHub {
-    mounts: Arc<Vec<Arc<MountState>>>,
+    mounts: Arc<RwLock<Vec<Arc<MountState>>>>,
 }
 
 impl MountHub {
     pub fn new(stations: Vec<StationConfig>) -> Self {
         let mounts = stations.into_iter().map(MountState::new).collect();
         Self {
-            mounts: Arc::new(mounts),
+            mounts: Arc::new(RwLock::new(mounts)),
         }
+    }
+
+    /// Dynamically registers a new station mount at runtime.
+    pub fn add_station(&self, station: StationConfig) -> Arc<MountState> {
+        let mount = MountState::new(station);
+        self.mounts
+            .write()
+            .expect("mounts lock poisoned")
+            .push(Arc::clone(&mount));
+        mount
+    }
+
+    /// Removes a station mount by shortcode at runtime.
+    pub fn remove_station(&self, shortcode: &str) -> bool {
+        let mut guard = self.mounts.write().expect("mounts lock poisoned");
+        let before = guard.len();
+        guard.retain(|m| m.station.shortcode != shortcode);
+        guard.len() < before
     }
 
     pub fn by_mount_path(&self, mount_path: &str) -> Option<Arc<MountState>> {
@@ -194,6 +212,8 @@ impl MountHub {
             format!("/{mount_path}")
         };
         self.mounts
+            .read()
+            .expect("mounts lock poisoned")
             .iter()
             .find(|m| m.station.mount_path == normalized)
             .cloned()
@@ -201,17 +221,27 @@ impl MountHub {
 
     pub fn by_shortcode(&self, shortcode: &str) -> Option<Arc<MountState>> {
         self.mounts
+            .read()
+            .expect("mounts lock poisoned")
             .iter()
             .find(|m| m.station.shortcode == shortcode)
             .cloned()
     }
 
     pub fn all_now_playing(&self) -> Vec<NowPlaying> {
-        self.mounts.iter().map(|m| m.now_playing()).collect()
+        self.mounts
+            .read()
+            .expect("mounts lock poisoned")
+            .iter()
+            .map(|m| m.now_playing())
+            .collect()
     }
 
-    pub fn mounts(&self) -> &[Arc<MountState>] {
-        &self.mounts
+    pub fn mounts(&self) -> Vec<Arc<MountState>> {
+        self.mounts
+            .read()
+            .expect("mounts lock poisoned")
+            .clone()
     }
 }
 
@@ -230,12 +260,28 @@ mod tests {
         assert_eq!(mount.listener_count(), 2);
 
         mount.publish_audio(Bytes::from_static(b"mp3-frame-bytes"));
-        assert_eq!(sub1.rx.recv().await.unwrap(), Bytes::from_static(b"mp3-frame-bytes"));
-        assert_eq!(sub2.rx.recv().await.unwrap(), Bytes::from_static(b"mp3-frame-bytes"));
+        assert_eq!(
+            sub1.rx.recv().await.unwrap(),
+            Bytes::from_static(b"mp3-frame-bytes")
+        );
+        assert_eq!(
+            sub2.rx.recv().await.unwrap(),
+            Bytes::from_static(b"mp3-frame-bytes")
+        );
 
         drop(sub1);
         assert_eq!(mount.listener_count(), 1);
         drop(sub2);
         assert_eq!(mount.listener_count(), 0);
+    }
+
+    #[test]
+    fn supports_dynamic_station_add_and_remove() {
+        let hub = MountHub::new(vec![]);
+        let st = StationConfig::default_station();
+        hub.add_station(st.clone());
+        assert!(hub.by_shortcode(&st.shortcode).is_some());
+        assert!(hub.remove_station(&st.shortcode));
+        assert!(hub.by_shortcode(&st.shortcode).is_none());
     }
 }

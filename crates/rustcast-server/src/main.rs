@@ -1,5 +1,6 @@
 use rustcast_autodj::LiquidsoapConfig;
 use rustcast_core::StationConfig;
+use rustcast_db::Database;
 use rustcast_server::state::AppState;
 use std::env;
 use std::net::SocketAddr;
@@ -21,12 +22,12 @@ async fn main() {
         .parse()
         .expect("invalid RUSTCAST_BIND address");
 
-    let mut station = StationConfig::default_station();
+    let mut fallback_station = StationConfig::default_station();
     if let Ok(media_dir) = env::var("RUSTCAST_MEDIA_DIR") {
-        station.media_dir = media_dir;
+        fallback_station.media_dir = media_dir;
     }
     if let Ok(source_pass) = env::var("RUSTCAST_SOURCE_PASSWORD") {
-        station.source_password = source_pass;
+        fallback_station.source_password = source_pass;
     }
 
     let liq_cfg = LiquidsoapConfig {
@@ -38,16 +39,43 @@ async fn main() {
         ),
     };
 
+    let (db, stations) = match env::var("DATABASE_URL") {
+        Ok(database_url) if !database_url.trim().is_empty() => {
+            info!("connecting to PostgreSQL...");
+            let db = Database::connect_and_migrate(&database_url)
+                .await
+                .expect("failed to connect to PostgreSQL and run migrations");
+            let stations = db
+                .ensure_default_station(&fallback_station)
+                .await
+                .expect("failed to load stations from PostgreSQL");
+            info!(count = stations.len(), "loaded stations from PostgreSQL");
+            (Some(db), stations)
+        }
+        _ => {
+            warn!(
+                "DATABASE_URL is not set; running in ephemeral in-memory mode. Set DATABASE_URL=postgres://... for PostgreSQL persistence."
+            );
+            (None, vec![fallback_station])
+        }
+    };
+
     let auto_start = env::var("RUSTCAST_AUTO_START")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let state = AppState::new(vec![station.clone()], liq_cfg);
+    let state = AppState::new(db, stations.clone(), liq_cfg);
 
     if auto_start {
-        if let Some(engine) = state.engine(&station.shortcode) {
-            if let Err(err) = engine.start().await {
-                warn!(error = %err, "auto-start Liquidsoap failed; server will continue running");
+        for station in &stations {
+            if let Some(engine) = state.engine(&station.shortcode) {
+                if let Err(err) = engine.start().await {
+                    warn!(
+                        station = %station.shortcode,
+                        error = %err,
+                        "auto-start Liquidsoap failed; server will continue running"
+                    );
+                }
             }
         }
     }
@@ -60,7 +88,7 @@ async fn main() {
     info!(
         version = env!("CARGO_PKG_VERSION"),
         addr = %bind_addr,
-        mount = %station.mount_path,
+        station_count = stations.len(),
         "RustCast server listening"
     );
 

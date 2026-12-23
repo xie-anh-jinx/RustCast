@@ -154,6 +154,94 @@ pub struct SongHistoryEntry {
     pub played_at: DateTime<Utc>,
 }
 
+/// Role assigned to a RustCast control-panel user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRole {
+    Admin,
+    StationManager,
+    Dj,
+}
+
+impl UserRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::StationManager => "station_manager",
+            Self::Dj => "dj",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "station_manager" => Self::StationManager,
+            "dj" => Self::Dj,
+            _ => Self::Admin,
+        }
+    }
+}
+
+/// Control-panel user account (password hash is never serialized).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct User {
+    pub id: u64,
+    pub username: String,
+    pub email: String,
+    pub role: UserRole,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Live DJ account authenticated by Liquidsoap's `input.harbor` callback.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DjAccount {
+    pub id: u64,
+    pub station_id: u64,
+    pub username: String,
+    pub display_name: String,
+    pub is_active: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Supported outbound webhook targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebhookKind {
+    Generic,
+    Discord,
+    Slack,
+}
+
+impl WebhookKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::Discord => "discord",
+            Self::Slack => "slack",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "discord" => Self::Discord,
+            "slack" => Self::Slack,
+            _ => Self::Generic,
+        }
+    }
+}
+
+/// Configured outbound webhook for station events.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Webhook {
+    pub id: u64,
+    pub station_id: u64,
+    pub name: String,
+    pub kind: WebhookKind,
+    pub url: String,
+    pub events: Vec<String>,
+    pub is_enabled: bool,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Real-time "Now Playing" snapshot for a station.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NowPlaying {

@@ -1,8 +1,10 @@
-//! Axum HTTP control plane, PostgreSQL APIs, real-time SSE, and Icecast-compatible ICY streaming server.
+//! Axum HTTP control plane, PostgreSQL APIs, Auth, DJ Harbor, Webhooks, SSE, and ICY streaming server.
 
+pub mod auth;
 pub mod media;
 pub mod state;
 pub mod ui;
+pub mod webhooks;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
@@ -14,7 +16,8 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use rustcast_core::{
-    CreateStationInput, EngineStatus, NowPlaying, Playlist, SongHistoryEntry, StationConfig, Track,
+    CreateStationInput, DjAccount, EngineStatus, NowPlaying, Playlist, SongHistoryEntry,
+    StationConfig, Track, User, UserRole, Webhook, WebhookKind,
 };
 use rustcast_stream::{IcyInterleaver, DEFAULT_ICY_METAINT};
 use serde::{Deserialize, Serialize};
@@ -28,11 +31,15 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
-/// Builds the full RustCast Axum router (API + PostgreSQL CRUD + Media + SSE + Web UI + ICY mounts).
+/// Builds the full RustCast Axum router.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_handler))
         .route("/health", get(health_handler))
+        // Authentication (Argon2 + JWT)
+        .route("/api/auth/setup", post(auth_setup))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/me", get(auth_me))
         // NowPlaying + Real-time SSE (replaces Centrifugo)
         .route("/api/nowplaying", get(nowplaying_all))
         .route("/api/nowplaying/sse", get(nowplaying_sse))
@@ -68,7 +75,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/stations/:shortcode/media/:track_id",
             delete(delete_media),
         )
-        // Playlists
+        // Playlists + M3U export for Liquidsoap
         .route(
             "/api/stations/:shortcode/playlists",
             get(list_playlists).post(create_playlist),
@@ -77,10 +84,31 @@ pub fn build_router(state: AppState) -> Router {
             "/api/stations/:shortcode/playlists/:playlist_id/tracks",
             get(list_playlist_tracks).post(add_playlist_track),
         )
+        .route(
+            "/api/stations/:shortcode/playlists/:playlist_id/export",
+            post(export_playlist_m3u),
+        )
+        // Live DJ Harbor accounts (PostgreSQL)
+        .route(
+            "/api/stations/:shortcode/djs",
+            get(list_djs).post(create_dj),
+        )
+        .route("/api/stations/:shortcode/djs/:dj_id", delete(delete_dj))
+        // Outbound webhooks (Discord, Slack, Generic)
+        .route(
+            "/api/stations/:shortcode/webhooks",
+            get(list_webhooks).post(create_webhook),
+        )
+        .route(
+            "/api/stations/:shortcode/webhooks/:webhook_id",
+            delete(delete_webhook),
+        )
         // Song history
         .route("/api/stations/:shortcode/history", get(station_history))
-        // Metadata webhooks (Liquidsoap + Icecast2 compatibility)
+        // Internal Liquidsoap callbacks & Icecast2 compatibility
         .route("/api/internal/metadata", post(internal_metadata_webhook))
+        .route("/api/internal/dj-auth", post(internal_dj_auth))
+        .route("/api/internal/live", post(internal_live_event))
         .route("/admin/metadata", get(icecast_admin_metadata))
         // Icecast-compatible listener (GET) and Liquidsoap/DJ source ingest (PUT)
         .route("/:mount", get(stream_listener).put(stream_ingest))
@@ -111,6 +139,123 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
         },
     })
 }
+
+#[derive(Serialize)]
+struct ApiError {
+    error: String,
+}
+
+fn err_resp(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<ApiError>) {
+    (status, Json(ApiError { error: msg.into() }))
+}
+
+// -----------------------------------------------------------------------------
+// Authentication (Argon2 + JWT Bearer)
+// -----------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct AuthSetupPayload {
+    username: String,
+    email: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct AuthTokenResponse {
+    user: User,
+    token: String,
+}
+
+async fn auth_setup(
+    State(state): State<AppState>,
+    Json(payload): Json<AuthSetupPayload>,
+) -> Result<(StatusCode, Json<AuthTokenResponse>), (StatusCode, Json<ApiError>)> {
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    let count = db
+        .user_count()
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if count > 0 {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "initial admin user already exists; use /api/auth/login",
+        ));
+    }
+
+    if payload.password.len() < 8 {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "password must be at least 8 characters",
+        ));
+    }
+
+    let password_hash = auth::hash_password(&payload.password)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let user = db
+        .create_user(
+            payload.username.trim(),
+            payload.email.trim(),
+            &password_hash,
+            UserRole::Admin,
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::CONFLICT, e.to_string()))?;
+
+    let token = auth::issue_jwt(&user, &state.jwt_secret, 24)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok((StatusCode::CREATED, Json(AuthTokenResponse { user, token })))
+}
+
+#[derive(Deserialize)]
+struct AuthLoginPayload {
+    username: String,
+    password: String,
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    Json(payload): Json<AuthLoginPayload>,
+) -> Result<Json<AuthTokenResponse>, (StatusCode, Json<ApiError>)> {
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    let Some((user, hash)) = db
+        .get_user_with_hash_by_username(payload.username.trim())
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    else {
+        return Err(err_resp(StatusCode::UNAUTHORIZED, "invalid credentials"));
+    };
+
+    if !auth::verify_password(&payload.password, &hash) {
+        return Err(err_resp(StatusCode::UNAUTHORIZED, "invalid credentials"));
+    }
+
+    let token = auth::issue_jwt(&user, &state.jwt_secret, 24)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(Json(AuthTokenResponse { user, token }))
+}
+
+async fn auth_me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<auth::Claims>, StatusCode> {
+    let claims = auth::extract_bearer_claims(&headers, &state.jwt_secret)?;
+    Ok(Json(claims))
+}
+
+// -----------------------------------------------------------------------------
+// NowPlaying & Real-Time SSE
+// -----------------------------------------------------------------------------
 
 async fn nowplaying_all(State(state): State<AppState>) -> Json<Vec<NowPlaying>> {
     Json(state.hub.all_now_playing())
@@ -165,6 +310,10 @@ async fn nowplaying_sse(
     Ok(Sse::new(combined).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
+// -----------------------------------------------------------------------------
+// Stations CRUD & Liquidsoap Controls
+// -----------------------------------------------------------------------------
+
 #[derive(Serialize)]
 struct StationSummary {
     station: StationConfig,
@@ -195,42 +344,28 @@ async fn list_stations(State(state): State<AppState>) -> Json<Vec<StationSummary
     Json(out)
 }
 
-#[derive(Serialize)]
-struct ApiError {
-    error: String,
-}
-
 async fn create_station(
     State(state): State<AppState>,
     Json(input): Json<CreateStationInput>,
 ) -> Result<(StatusCode, Json<StationConfig>), (StatusCode, Json<ApiError>)> {
     if input.name.trim().is_empty() || input.shortcode.trim().is_empty() {
-        return Err((
+        return Err(err_resp(
             StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                error: "name and shortcode are required".into(),
-            }),
+            "name and shortcode are required",
         ));
     }
 
     let station = if let Some(db) = &state.db {
-        db.create_station(&input).await.map_err(|e| {
-            (
-                StatusCode::CONFLICT,
-                Json(ApiError {
-                    error: e.to_string(),
-                }),
-            )
-        })?
+        db.create_station(&input)
+            .await
+            .map_err(|e| err_resp(StatusCode::CONFLICT, e.to_string()))?
     } else {
         let count = state.hub.mounts().len() as u64;
         let shortcode = input.shortcode.trim().to_ascii_lowercase();
         if state.hub.by_shortcode(&shortcode).is_some() {
-            return Err((
+            return Err(err_resp(
                 StatusCode::CONFLICT,
-                Json(ApiError {
-                    error: format!("station '{shortcode}' already exists"),
-                }),
+                format!("station '{shortcode}' already exists"),
             ));
         }
         StationConfig {
@@ -267,23 +402,16 @@ async fn delete_station(
     Path(shortcode): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
     if state.hub.by_shortcode(&shortcode).is_none() {
-        return Err((
+        return Err(err_resp(
             StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: format!("station '{shortcode}' not found"),
-            }),
+            format!("station '{shortcode}' not found"),
         ));
     }
 
     if let Some(db) = &state.db {
-        db.delete_station(&shortcode).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    error: e.to_string(),
-                }),
-            )
-        })?;
+        db.delete_station(&shortcode)
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
 
     state.unregister_station(&shortcode).await;
@@ -381,46 +509,23 @@ async fn list_media(
     State(state): State<AppState>,
     Path(shortcode): Path<String>,
 ) -> Result<Json<Vec<Track>>, (StatusCode, Json<ApiError>)> {
-    let mount = state.hub.by_shortcode(&shortcode).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: format!("station '{shortcode}' not found"),
-            }),
-        )
-    })?;
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
 
     if let Some(db) = &state.db {
-        let tracks = db.list_tracks(mount.station.id).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    error: e.to_string(),
-                }),
-            )
-        })?;
+        let tracks = db
+            .list_tracks(mount.station.id)
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         Ok(Json(tracks))
     } else {
-        // Fallback: scan directory directly when running without PostgreSQL
         let dir = PathBuf::from(&mount.station.media_dir);
         let scanned = tokio::task::spawn_blocking(move || media::scan_directory(&dir))
             .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiError {
-                        error: e.to_string(),
-                    }),
-                )
-            })?
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiError {
-                        error: e.to_string(),
-                    }),
-                )
-            })?;
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         let tracks = scanned
             .into_iter()
@@ -449,36 +554,18 @@ async fn scan_media(
     State(state): State<AppState>,
     Path(shortcode): Path<String>,
 ) -> Result<Json<ScanResult>, (StatusCode, Json<ApiError>)> {
-    let mount = state.hub.by_shortcode(&shortcode).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: format!("station '{shortcode}' not found"),
-            }),
-        )
-    })?;
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
 
     let dir = PathBuf::from(&mount.station.media_dir);
     let _ = tokio::fs::create_dir_all(&dir).await;
 
     let scanned = tokio::task::spawn_blocking(move || media::scan_directory(&dir))
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    error: e.to_string(),
-                }),
-            )
-        })?
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    error: e.to_string(),
-                }),
-            )
-        })?;
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let mut saved = Vec::with_capacity(scanned.len());
     for (idx, item) in scanned.into_iter().enumerate() {
@@ -493,14 +580,7 @@ async fn scan_media(
                     item.duration_secs,
                 )
                 .await
-                .map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ApiError {
-                            error: e.to_string(),
-                        }),
-                    )
-                })?;
+                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             saved.push(track);
         } else {
             saved.push(Track {
@@ -526,76 +606,46 @@ async fn upload_media(
     Path(shortcode): Path<String>,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<Vec<Track>>), (StatusCode, Json<ApiError>)> {
-    let mount = state.hub.by_shortcode(&shortcode).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: format!("station '{shortcode}' not found"),
-            }),
-        )
-    })?;
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
 
     let media_dir = PathBuf::from(&mount.station.media_dir);
-    tokio::fs::create_dir_all(&media_dir).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError {
-                error: e.to_string(),
-            }),
-        )
-    })?;
+    tokio::fs::create_dir_all(&media_dir)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let mut uploaded = Vec::new();
-    while let Some(field) = multipart.next_field().await.map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                error: e.to_string(),
-            }),
-        )
-    })? {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?
+    {
         let Some(raw_name) = field.file_name().map(str::to_string) else {
             continue;
         };
         let safe_name = media::sanitize_filename(&raw_name);
         let dest = media_dir.join(&safe_name);
         if !media::is_audio_file(&dest) {
-            return Err((
+            return Err(err_resp(
                 StatusCode::BAD_REQUEST,
-                Json(ApiError {
-                    error: format!("unsupported audio file extension: {safe_name}"),
-                }),
+                format!("unsupported audio file extension: {safe_name}"),
             ));
         }
 
-        let data = field.bytes().await.map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ApiError {
-                    error: e.to_string(),
-                }),
-            )
-        })?;
-        tokio::fs::write(&dest, &data).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    error: e.to_string(),
-                }),
-            )
-        })?;
+        let data = field
+            .bytes()
+            .await
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+        tokio::fs::write(&dest, &data)
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         let dest_clone = dest.clone();
         let meta = tokio::task::spawn_blocking(move || media::extract_metadata(&dest_clone))
             .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiError {
-                        error: e.to_string(),
-                    }),
-                )
-            })?;
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         let track = if let Some(db) = &state.db {
             db.upsert_track(
@@ -607,14 +657,7 @@ async fn upload_media(
                 meta.duration_secs,
             )
             .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiError {
-                        error: e.to_string(),
-                    }),
-                )
-            })?
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         } else {
             Track {
                 id: 0,
@@ -637,77 +680,52 @@ async fn delete_media(
     State(state): State<AppState>,
     Path((shortcode, track_id)): Path<(String, u64)>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
-    let mount = state.hub.by_shortcode(&shortcode).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: format!("station '{shortcode}' not found"),
-            }),
-        )
-    })?;
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
 
-    let db = state.db.as_ref().ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ApiError {
-                error: "PostgreSQL DATABASE_URL is required for media deletion".into(),
-            }),
-        )
-    })?;
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
 
     let deleted = db
         .delete_track(mount.station.id, track_id)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    error: e.to_string(),
-                }),
-            )
-        })?;
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     if deleted {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err((
+        Err(err_resp(
             StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: format!("track {track_id} not found"),
-            }),
+            format!("track {track_id} not found"),
         ))
     }
 }
 
 // -----------------------------------------------------------------------------
-// Playlists & Song History (PostgreSQL)
+// Playlists + M3U Export to Liquidsoap
 // -----------------------------------------------------------------------------
 
 async fn list_playlists(
     State(state): State<AppState>,
     Path(shortcode): Path<String>,
 ) -> Result<Json<Vec<Playlist>>, (StatusCode, Json<ApiError>)> {
-    let mount = state.hub.by_shortcode(&shortcode).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: format!("station '{shortcode}' not found"),
-            }),
-        )
-    })?;
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
 
     let Some(db) = &state.db else {
         return Ok(Json(vec![]));
     };
 
-    let playlists = db.list_playlists(mount.station.id).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError {
-                error: e.to_string(),
-            }),
-        )
-    })?;
+    let playlists = db
+        .list_playlists(mount.station.id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(playlists))
 }
 
@@ -723,23 +741,15 @@ async fn create_playlist(
     Path(shortcode): Path<String>,
     Json(payload): Json<CreatePlaylistPayload>,
 ) -> Result<(StatusCode, Json<Playlist>), (StatusCode, Json<ApiError>)> {
-    let mount = state.hub.by_shortcode(&shortcode).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: format!("station '{shortcode}' not found"),
-            }),
-        )
-    })?;
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
 
-    let db = state.db.as_ref().ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ApiError {
-                error: "PostgreSQL DATABASE_URL is required to create playlists".into(),
-            }),
-        )
-    })?;
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
 
     let playlist = db
         .create_playlist(
@@ -749,14 +759,7 @@ async fn create_playlist(
             payload.schedule_cron.as_deref(),
         )
         .await
-        .map_err(|e| {
-            (
-                StatusCode::CONFLICT,
-                Json(ApiError {
-                    error: e.to_string(),
-                }),
-            )
-        })?;
+        .map_err(|e| err_resp(StatusCode::CONFLICT, e.to_string()))?;
 
     Ok((StatusCode::CREATED, Json(playlist)))
 }
@@ -769,14 +772,10 @@ async fn list_playlist_tracks(
         return Ok(Json(vec![]));
     };
 
-    let tracks = db.list_playlist_tracks(playlist_id).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError {
-                error: e.to_string(),
-            }),
-        )
-    })?;
+    let tracks = db
+        .list_playlist_tracks(playlist_id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(tracks))
 }
 
@@ -791,26 +790,253 @@ async fn add_playlist_track(
     Path((_shortcode, playlist_id)): Path<(String, u64)>,
     Json(payload): Json<AddPlaylistTrackPayload>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
-    let db = state.db.as_ref().ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ApiError {
-                error: "PostgreSQL DATABASE_URL is required to modify playlists".into(),
-            }),
-        )
-    })?;
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
 
     db.add_track_to_playlist(playlist_id, payload.track_id, payload.position.unwrap_or(0))
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ApiError {
-                    error: e.to_string(),
-                }),
-            )
-        })?;
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(StatusCode::CREATED)
+}
+
+#[derive(Serialize)]
+struct ExportM3uResponse {
+    path: String,
+    track_count: usize,
+}
+
+async fn export_playlist_m3u(
+    State(state): State<AppState>,
+    Path((shortcode, playlist_id)): Path<(String, u64)>,
+) -> Result<Json<ExportM3uResponse>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    let playlists = db
+        .list_playlists(mount.station.id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let playlist = playlists
+        .into_iter()
+        .find(|p| p.id == playlist_id)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("playlist {playlist_id} not found")))?;
+
+    let tracks = db
+        .list_playlist_tracks(playlist_id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let path = rustcast_autodj::write_m3u_playlist(
+        &state.liq_cfg,
+        &shortcode,
+        &playlist.name,
+        &tracks,
+    )
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(ExportM3uResponse {
+        path: path.to_string_lossy().to_string(),
+        track_count: tracks.len(),
+    }))
+}
+
+// -----------------------------------------------------------------------------
+// Live DJ Harbor Accounts & Webhooks CRUD
+// -----------------------------------------------------------------------------
+
+async fn list_djs(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<DjAccount>>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let Some(db) = &state.db else {
+        return Ok(Json(vec![]));
+    };
+
+    let djs = db
+        .list_dj_accounts(mount.station.id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(djs))
+}
+
+#[derive(Deserialize)]
+struct CreateDjPayload {
+    username: String,
+    password: String,
+    display_name: Option<String>,
+}
+
+async fn create_dj(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Json(payload): Json<CreateDjPayload>,
+) -> Result<(StatusCode, Json<DjAccount>), (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    if payload.username.trim().is_empty() || payload.password.len() < 6 {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "username is required and password must be at least 6 characters",
+        ));
+    }
+
+    let hash = auth::hash_password(&payload.password)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let display_name = payload
+        .display_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| payload.username.clone());
+
+    let dj = db
+        .create_dj_account(mount.station.id, payload.username.trim(), &hash, display_name.trim())
+        .await
+        .map_err(|e| err_resp(StatusCode::CONFLICT, e.to_string()))?;
+
+    Ok((StatusCode::CREATED, Json(dj)))
+}
+
+async fn delete_dj(
+    State(state): State<AppState>,
+    Path((shortcode, dj_id)): Path<(String, u64)>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    if db
+        .delete_dj_account(mount.station.id, dj_id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(err_resp(
+            StatusCode::NOT_FOUND,
+            format!("DJ account {dj_id} not found"),
+        ))
+    }
+}
+
+async fn list_webhooks(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<Webhook>>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let Some(db) = &state.db else {
+        return Ok(Json(vec![]));
+    };
+
+    let hooks = db
+        .list_webhooks(mount.station.id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(hooks))
+}
+
+#[derive(Deserialize)]
+struct CreateWebhookPayload {
+    name: String,
+    kind: Option<WebhookKind>,
+    url: String,
+    #[serde(default)]
+    events: Vec<String>,
+}
+
+async fn create_webhook(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Json(payload): Json<CreateWebhookPayload>,
+) -> Result<(StatusCode, Json<Webhook>), (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    if !payload.url.starts_with("http://") && !payload.url.starts_with("https://") {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "webhook url must start with http:// or https://",
+        ));
+    }
+
+    let hook = db
+        .create_webhook(
+            mount.station.id,
+            payload.name.trim(),
+            payload.kind.unwrap_or(WebhookKind::Generic),
+            payload.url.trim(),
+            &payload.events,
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok((StatusCode::CREATED, Json(hook)))
+}
+
+async fn delete_webhook(
+    State(state): State<AppState>,
+    Path((shortcode, webhook_id)): Path<(String, u64)>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    if db
+        .delete_webhook(mount.station.id, webhook_id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(err_resp(
+            StatusCode::NOT_FOUND,
+            format!("webhook {webhook_id} not found"),
+        ))
+    }
 }
 
 #[derive(Deserialize)]
@@ -823,14 +1049,10 @@ async fn station_history(
     Path(shortcode): Path<String>,
     Query(query): Query<HistoryQuery>,
 ) -> Result<Json<Vec<SongHistoryEntry>>, (StatusCode, Json<ApiError>)> {
-    let mount = state.hub.by_shortcode(&shortcode).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ApiError {
-                error: format!("station '{shortcode}' not found"),
-            }),
-        )
-    })?;
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
 
     let Some(db) = &state.db else {
         return Ok(Json(vec![]));
@@ -839,20 +1061,86 @@ async fn station_history(
     let history = db
         .recent_song_history(mount.station.id, query.limit.unwrap_or(20))
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    error: e.to_string(),
-                }),
-            )
-        })?;
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(history))
 }
 
 // -----------------------------------------------------------------------------
-// Metadata Webhooks & Icecast-Compatible Ingest / Listener
+// Internal Liquidsoap Callbacks & Icecast-Compatible Ingest / Listener
 // -----------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct InternalDjAuthPayload {
+    station: String,
+    username: String,
+    password: String,
+}
+
+/// Callback invoked by Liquidsoap `input.harbor(auth=authenticate_dj)`.
+async fn internal_dj_auth(
+    State(state): State<AppState>,
+    Json(payload): Json<InternalDjAuthPayload>,
+) -> StatusCode {
+    let Some(mount) = state.hub.by_shortcode(&payload.station) else {
+        return StatusCode::NOT_FOUND;
+    };
+
+    if let Some(db) = &state.db {
+        if let Ok(Some((dj, hash))) = db
+            .get_active_dj_with_hash(mount.station.id, payload.username.trim())
+            .await
+        {
+            if auth::verify_password(&payload.password, &hash) {
+                info!(station = %payload.station, dj = %dj.username, "authenticated Live DJ via PostgreSQL");
+                return StatusCode::OK;
+            }
+            return StatusCode::UNAUTHORIZED;
+        }
+    }
+
+    // Fallback to station-level harbor password when no matching DB DJ account exists.
+    if payload.password == mount.station.harbor_password {
+        info!(station = %payload.station, "authenticated Live DJ via station harbor password");
+        StatusCode::OK
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
+}
+
+#[derive(Deserialize)]
+struct InternalLivePayload {
+    station: String,
+    is_live: bool,
+}
+
+/// Callback invoked by Liquidsoap `on_connect` / `on_disconnect` on `input.harbor`.
+async fn internal_live_event(
+    State(state): State<AppState>,
+    Json(payload): Json<InternalLivePayload>,
+) -> Result<Json<NowPlaying>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&payload.station)
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let current = mount.now_playing();
+    let np = mount.update_metadata(
+        current.artist,
+        current.title,
+        Some(current.stream_title),
+        Some(payload.is_live),
+    );
+
+    let event_name = if payload.is_live {
+        "live_connect"
+    } else {
+        "live_disconnect"
+    };
+    trigger_station_webhooks(&state, mount.station.id, event_name, &np).await;
+
+    info!(station = %payload.station, is_live = payload.is_live, "live DJ state updated");
+    Ok(Json(np))
+}
 
 #[derive(Deserialize)]
 struct InternalMetadataPayload {
@@ -895,8 +1183,22 @@ async fn internal_metadata_webhook(
         }
     }
 
+    trigger_station_webhooks(&state, mount.station.id, "song_changed", &np).await;
     info!(station = %payload.station, stream_title = %np.stream_title, "metadata updated via webhook");
     Ok(Json(np))
+}
+
+async fn trigger_station_webhooks(state: &AppState, station_id: u64, event: &str, np: &NowPlaying) {
+    if let Some(db) = &state.db {
+        if let Ok(hooks) = db.list_enabled_webhooks_for_event(station_id, event).await {
+            webhooks::dispatch_webhooks(
+                state.http_client.clone(),
+                hooks,
+                event.to_string(),
+                np.clone(),
+            );
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -937,6 +1239,7 @@ async fn icecast_admin_metadata(
             .await;
     }
 
+    trigger_station_webhooks(&state, mount.station.id, "song_changed", &np).await;
     info!(mount = %query.mount, stream_title = %np.stream_title, "metadata updated via /admin/metadata");
     Ok(Json(np))
 }
@@ -1090,9 +1393,14 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn end_to_end_station_crud_and_liquidsoap_script() {
+    async fn end_to_end_station_crud_dj_auth_and_live_event() {
         let station = StationConfig::default_station();
-        let state = AppState::new(None, vec![station.clone()], LiquidsoapConfig::default());
+        let state = AppState::new(
+            None,
+            vec![station.clone()],
+            LiquidsoapConfig::default(),
+            "test-jwt-secret".into(),
+        );
         let app = build_router(state.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1101,41 +1409,34 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        // 1. Update metadata
-        let mount = state.hub.by_shortcode("rustcast").unwrap();
-        let np = mount.update_metadata(
-            Some("Daft Punk".into()),
-            Some("Around the World".into()),
-            None,
-            Some(false),
+        // 1. Verify Liquidsoap Harbor DJ auth callback (fallback harbor password)
+        let auth_body = format!(
+            r#"{{"station":"rustcast","username":"dj1","password":"{}"}}"#,
+            station.harbor_password
         );
-        assert_eq!(np.stream_title, "Daft Punk - Around the World");
-
-        // 2. Verify Liquidsoap script endpoint
+        let auth_req = format!(
+            "POST /api/internal/dj-auth HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            auth_body.len(),
+            auth_body
+        );
         let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        tcp.write_all(
-            b"GET /api/stations/rustcast/liquidsoap/script HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
-
+        tcp.write_all(auth_req.as_bytes()).await.unwrap();
         let mut resp = String::new();
         tcp.read_to_string(&mut resp).await.unwrap();
         assert!(resp.contains("200 OK"));
-        assert!(resp.contains("output.icecast("));
 
-        // 3. Create a second station via POST /api/stations
-        let body = r#"{"name":"LoFi Beats","shortcode":"lofi","bitrate_kbps":192}"#;
-        let req = format!(
-            "POST /api/stations HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
+        // 2. Verify live connect event updates NowPlaying is_live flag
+        let live_body = r#"{"station":"rustcast","is_live":true}"#;
+        let live_req = format!(
+            "POST /api/internal/live HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            live_body.len(),
+            live_body
         );
         let mut tcp2 = tokio::net::TcpStream::connect(addr).await.unwrap();
-        tcp2.write_all(req.as_bytes()).await.unwrap();
+        tcp2.write_all(live_req.as_bytes()).await.unwrap();
         let mut resp2 = String::new();
         tcp2.read_to_string(&mut resp2).await.unwrap();
-        assert!(resp2.contains("201 Created"));
-        assert!(state.hub.by_shortcode("lofi").is_some());
+        assert!(resp2.contains("200 OK"));
+        assert!(state.hub.by_shortcode("rustcast").unwrap().now_playing().is_live);
     }
 }

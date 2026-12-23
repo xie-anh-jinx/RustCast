@@ -1,4 +1,4 @@
-//! Shared application state for RustCast server (PostgreSQL + dynamic mounts + Liquidsoap).
+//! Shared application state for RustCast server (PostgreSQL + dynamic mounts + Liquidsoap + Auth).
 
 use rustcast_autodj::{AudioEngine, LiquidsoapConfig, LiquidsoapEngine};
 use rustcast_core::StationConfig;
@@ -6,6 +6,7 @@ use rustcast_db::Database;
 use rustcast_stream::MountHub;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -13,6 +14,8 @@ pub struct AppState {
     pub hub: MountHub,
     pub engines: Arc<RwLock<HashMap<String, Arc<dyn AudioEngine>>>>,
     pub liq_cfg: LiquidsoapConfig,
+    pub jwt_secret: String,
+    pub http_client: reqwest::Client,
 }
 
 impl AppState {
@@ -20,6 +23,7 @@ impl AppState {
         db: Option<Database>,
         stations: Vec<StationConfig>,
         liq_cfg: LiquidsoapConfig,
+        jwt_secret: String,
     ) -> Self {
         let mut engines: HashMap<String, Arc<dyn AudioEngine>> = HashMap::new();
         for station in &stations {
@@ -27,11 +31,18 @@ impl AppState {
             engines.insert(station.shortcode.clone(), Arc::new(engine));
         }
 
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("failed to build HTTP client");
+
         Self {
             db,
             hub: MountHub::new(stations),
             engines: Arc::new(RwLock::new(engines)),
             liq_cfg,
+            jwt_secret,
+            http_client,
         }
     }
 

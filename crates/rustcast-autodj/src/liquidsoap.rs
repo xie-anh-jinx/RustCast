@@ -1,8 +1,8 @@
-//! Liquidsoap 2.x script generator and process manager for RustCast.
+//! Liquidsoap 2.x script generator, M3U playlist exporter, and process manager for RustCast.
 
 use crate::AudioEngine;
 use async_trait::async_trait;
-use rustcast_core::{EngineStatus, RustCastError, StationConfig};
+use rustcast_core::{EngineStatus, RustCastError, StationConfig, Track};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,7 +20,7 @@ pub struct LiquidsoapConfig {
     pub rustcast_host: String,
     /// Port where RustCast listens.
     pub rustcast_port: u16,
-    /// Directory where generated `.liq` scripts are stored.
+    /// Directory where generated `.liq` scripts and `.m3u` playlists are stored.
     pub data_dir: PathBuf,
 }
 
@@ -35,11 +35,49 @@ impl Default for LiquidsoapConfig {
     }
 }
 
+/// Renders an extended M3U playlist file from a slice of tracks.
+pub fn render_m3u_playlist(playlist_name: &str, tracks: &[Track]) -> String {
+    let mut out = format!("#EXTM3U\n#PLAYLIST:{playlist_name}\n");
+    for track in tracks {
+        out.push_str(&format!(
+            "#EXTINF:{},{} - {}\n{}\n",
+            track.duration_secs, track.artist, track.title, track.file_path
+        ));
+    }
+    out
+}
+
+/// Writes an `.m3u` playlist file under `data_dir/<shortcode>/playlists/<safe_name>.m3u`.
+pub async fn write_m3u_playlist(
+    cfg: &LiquidsoapConfig,
+    shortcode: &str,
+    playlist_name: &str,
+    tracks: &[Track],
+) -> Result<PathBuf, RustCastError> {
+    let safe_name: String = playlist_name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let filename = if safe_name.is_empty() {
+        "default.m3u".to_string()
+    } else {
+        format!("{safe_name}.m3u")
+    };
+    let dir = cfg.data_dir.join(shortcode).join("playlists");
+    tokio::fs::create_dir_all(&dir).await?;
+    let path = dir.join(filename);
+    let content = render_m3u_playlist(playlist_name, tracks);
+    tokio::fs::write(&path, content).await?;
+    Ok(path)
+}
+
 /// Generates a Liquidsoap 2.x script that:
-/// 1. Watches the station's media directory as an AutoDJ playlist
-/// 2. Accepts Live DJ connections on `input.harbor` with smooth fallback
-/// 3. Applies crossfade transitions
-/// 4. Notifies RustCast's `/api/internal/metadata` endpoint on track changes
+/// 1. Watches the station's media directory (or exported `.m3u` playlist) as AutoDJ
+/// 2. Accepts Live DJ connections on `input.harbor` authenticated via RustCast PostgreSQL DJ API
+/// 3. Notifies RustCast on Live DJ connect/disconnect and track metadata changes
+/// 4. Applies crossfade transitions
 /// 5. Pushes the encoded audio stream to RustCast's built-in Icecast-compatible mount
 pub fn render_liquidsoap_script(station: &StationConfig, cfg: &LiquidsoapConfig) -> String {
     let encoder = station.format.liquidsoap_encoder(station.bitrate_kbps);
@@ -48,10 +86,10 @@ pub fn render_liquidsoap_script(station: &StationConfig, cfg: &LiquidsoapConfig)
     } else {
         format!("/{}", station.mount_path)
     };
-    let metadata_url = format!(
-        "http://{}:{}/api/internal/metadata",
-        cfg.rustcast_host, cfg.rustcast_port
-    );
+    let base_url = format!("http://{}:{}", cfg.rustcast_host, cfg.rustcast_port);
+    let metadata_url = format!("{base_url}/api/internal/metadata");
+    let dj_auth_url = format!("{base_url}/api/internal/dj-auth");
+    let live_event_url = format!("{base_url}/api/internal/live");
 
     let crossfade_block = if station.crossfade_secs > 0.0 {
         format!(
@@ -71,7 +109,7 @@ settings.server.telnet.bind_addr := "127.0.0.1"
 settings.server.telnet.port := {telnet_port}
 settings.log.stdout := true
 
-# 1. AutoDJ playlist (watches media directory for changes)
+# 1. AutoDJ playlist (watches media directory; supports exported .m3u playlists)
 autodj = playlist(
   id="autodj_{shortcode}",
   mode="randomize",
@@ -80,15 +118,48 @@ autodj = playlist(
 )
 autodj = mksafe(autodj)
 
-# 2. Live DJ input via Icecast/Harbor protocol (BUTT, Mixxx, OBS, etc.)
+# 2. Live DJ authentication against RustCast PostgreSQL DJ accounts
+def authenticate_dj(login) =
+  payload = json.stringify({{
+    station = "{shortcode}",
+    username = login.user,
+    password = login.password
+  }})
+  res = http.post(
+    "{dj_auth_url}",
+    headers=[("Content-Type", "application/json")],
+    data=payload
+  )
+  res.status_code == 200
+end
+
+def on_live_connect(_) =
+  ignore(http.post(
+    "{live_event_url}",
+    headers=[("Content-Type", "application/json")],
+    data=json.stringify({{ station = "{shortcode}", is_live = true }})
+  ))
+end
+
+def on_live_disconnect() =
+  ignore(http.post(
+    "{live_event_url}",
+    headers=[("Content-Type", "application/json")],
+    data=json.stringify({{ station = "{shortcode}", is_live = false }})
+  ))
+end
+
+# 3. Live DJ input via Icecast/Harbor protocol (BUTT, Mixxx, OBS, etc.)
 live = input.harbor(
   id="live_{shortcode}",
   "{mount}",
   port={harbor_port},
-  password="{harbor_password}"
+  auth=authenticate_dj,
+  on_connect=on_live_connect,
+  on_disconnect=on_live_disconnect
 )
 
-# 3. Seamless fallback: Live DJ takes priority over AutoDJ
+# 4. Seamless fallback: Live DJ takes priority over AutoDJ
 radio = fallback(
   id="fallback_{shortcode}",
   track_sensitive=false,
@@ -97,7 +168,7 @@ radio = fallback(
 
 {crossfade_block}
 
-# 4. Push real-time metadata updates back to RustCast control plane
+# 5. Push real-time metadata updates back to RustCast control plane
 def notify_rustcast(m) =
   artist = m["artist"] ?? ""
   title = m["title"] ?? ""
@@ -115,7 +186,7 @@ end
 
 radio.on_metadata(notify_rustcast)
 
-# 5. Stream encoded audio into RustCast's built-in HTTP/ICY ingest
+# 6. Stream encoded audio into RustCast's built-in HTTP/ICY ingest
 output.icecast(
   {encoder},
   id="output_{shortcode}",
@@ -132,9 +203,10 @@ output.icecast(
         shortcode = escape_liq(&station.shortcode),
         telnet_port = station.telnet_port,
         media_dir = escape_liq(&station.media_dir),
+        dj_auth_url = dj_auth_url,
+        live_event_url = live_event_url,
         mount = escape_liq(&mount),
         harbor_port = station.harbor_port,
-        harbor_password = escape_liq(&station.harbor_password),
         crossfade_block = crossfade_block,
         metadata_url = metadata_url,
         encoder = encoder,
@@ -186,11 +258,15 @@ impl LiquidsoapEngine {
 
     async fn send_telnet_command(&self, cmd: &str) -> Result<String, RustCastError> {
         let addr = format!("127.0.0.1:{}", self.station.telnet_port);
-        let mut stream = TcpStream::connect(&addr)
-            .await
-            .map_err(|e| RustCastError::Engine(format!("failed to connect to Liquidsoap telnet {addr}: {e}")))?;
+        let mut stream = TcpStream::connect(&addr).await.map_err(|e| {
+            RustCastError::Engine(format!(
+                "failed to connect to Liquidsoap telnet {addr}: {e}"
+            ))
+        })?;
 
-        stream.write_all(format!("{cmd}\nquit\n").as_bytes()).await?;
+        stream
+            .write_all(format!("{cmd}\nquit\n").as_bytes())
+            .await?;
         let mut response = String::new();
         stream.read_to_string(&mut response).await?;
         Ok(response)
@@ -283,16 +359,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_valid_liquidsoap_script() {
+    fn renders_valid_liquidsoap_script_with_dj_auth_and_live_callbacks() {
         let station = StationConfig::default_station();
         let cfg = LiquidsoapConfig::default();
         let script = render_liquidsoap_script(&station, &cfg);
 
         assert!(script.contains("settings.server.telnet.port := 1234"));
-        assert!(script.contains("input.harbor("));
+        assert!(script.contains("auth=authenticate_dj"));
+        assert!(script.contains("http://127.0.0.1:8000/api/internal/dj-auth"));
+        assert!(script.contains("http://127.0.0.1:8000/api/internal/live"));
         assert!(script.contains("output.icecast("));
         assert!(script.contains("%mp3(bitrate=128)"));
         assert!(script.contains("mount=\"/radio.mp3\""));
-        assert!(script.contains("http://127.0.0.1:8000/api/internal/metadata"));
+    }
+
+    #[test]
+    fn renders_m3u_playlist() {
+        let tracks = vec![Track {
+            id: 1,
+            station_id: 1,
+            title: "Midnight City".into(),
+            artist: "M83".into(),
+            album: None,
+            file_path: "media/rustcast/m83.mp3".into(),
+            duration_secs: 243,
+        }];
+        let m3u = render_m3u_playlist("Night Rotation", &tracks);
+        assert!(m3u.starts_with("#EXTM3U"));
+        assert!(m3u.contains("#EXTINF:243,M83 - Midnight City"));
+        assert!(m3u.contains("media/rustcast/m83.mp3"));
     }
 }

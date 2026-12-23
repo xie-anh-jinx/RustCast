@@ -122,6 +122,38 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     </div>
 
     <div class="card">
+      <h2>Live DJ Accounts (Liquidsoap Harbor)</h2>
+      <div class="row">
+        <input type="text" id="dj-user" placeholder="DJ Username" />
+        <input type="text" id="dj-pass" placeholder="Password (min 6 chars)" />
+        <input type="text" id="dj-name" placeholder="Display Name" />
+        <button class="primary" onclick="createDj()">Add DJ</button>
+      </div>
+      <table>
+        <thead><tr><th>Username</th><th>Display Name</th><th>Status</th></tr></thead>
+        <tbody id="dj-rows"><tr><td colspan="3" class="muted">No DJ accounts configured.</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>Outbound Webhooks (Discord / Slack / Generic)</h2>
+      <div class="row">
+        <input type="text" id="wh-name" placeholder="Webhook Name" />
+        <select id="wh-kind">
+          <option value="discord">Discord</option>
+          <option value="slack">Slack</option>
+          <option value="generic">Generic JSON</option>
+        </select>
+        <input type="text" id="wh-url" placeholder="https://..." style="flex:1;min-width:220px" />
+        <button class="primary" onclick="createWebhook()">Add Webhook</button>
+      </div>
+      <table>
+        <thead><tr><th>Name</th><th>Type</th><th>Events</th></tr></thead>
+        <tbody id="wh-rows"><tr><td colspan="3" class="muted">No webhooks configured.</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card">
       <h2>Create New Station</h2>
       <div class="row">
         <input type="text" id="new-name" placeholder="Station Name (e.g. LoFi Radio)" />
@@ -194,6 +226,75 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         try { renderNowPlaying(JSON.parse(ev.data)); } catch (_) {}
       };
       loadMedia();
+      loadDjs();
+      loadWebhooks();
+    }
+
+    async function loadDjs() {
+      const res = await fetch(`/api/stations/${currentShortcode}/djs`);
+      const list = await res.json();
+      const tbody = document.getElementById('dj-rows');
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="3" class="muted">No DJ accounts configured.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map((d) =>
+        `<tr><td>${d.username}</td><td>${d.display_name}</td><td>${d.is_active ? 'Active' : 'Disabled'}</td></tr>`
+      ).join('');
+    }
+
+    async function createDj() {
+      const username = document.getElementById('dj-user').value.trim();
+      const password = document.getElementById('dj-pass').value;
+      const display_name = document.getElementById('dj-name').value.trim();
+      const res = await fetch(`/api/stations/${currentShortcode}/djs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password, display_name }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        toast(`Added DJ "${data.username}"`);
+        document.getElementById('dj-user').value = '';
+        document.getElementById('dj-pass').value = '';
+        document.getElementById('dj-name').value = '';
+        loadDjs();
+      } else {
+        toast(data.error || 'Failed to add DJ');
+      }
+    }
+
+    async function loadWebhooks() {
+      const res = await fetch(`/api/stations/${currentShortcode}/webhooks`);
+      const list = await res.json();
+      const tbody = document.getElementById('wh-rows');
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="3" class="muted">No webhooks configured.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map((w) =>
+        `<tr><td>${w.name}</td><td>${w.kind}</td><td class="muted">${(w.events || []).join(', ')}</td></tr>`
+      ).join('');
+    }
+
+    async function createWebhook() {
+      const name = document.getElementById('wh-name').value.trim();
+      const kind = document.getElementById('wh-kind').value;
+      const url = document.getElementById('wh-url').value.trim();
+      const res = await fetch(`/api/stations/${currentShortcode}/webhooks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, kind, url }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        toast(`Added webhook "${data.name}"`);
+        document.getElementById('wh-name').value = '';
+        document.getElementById('wh-url').value = '';
+        loadWebhooks();
+      } else {
+        toast(data.error || 'Failed to add webhook');
+      }
     }
 
     async function loadMedia() {
@@ -215,6 +316,75 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const data = await res.json();
       toast(`Scanned ${data.scanned ?? 0} audio files.`);
       loadMedia();
+      loadDjs();
+      loadWebhooks();
+    }
+
+    async function loadDjs() {
+      const res = await fetch(`/api/stations/${currentShortcode}/djs`);
+      const list = await res.json();
+      const tbody = document.getElementById('dj-rows');
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="3" class="muted">No DJ accounts configured.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map((d) =>
+        `<tr><td>${d.username}</td><td>${d.display_name}</td><td>${d.is_active ? 'Active' : 'Disabled'}</td></tr>`
+      ).join('');
+    }
+
+    async function createDj() {
+      const username = document.getElementById('dj-user').value.trim();
+      const password = document.getElementById('dj-pass').value;
+      const display_name = document.getElementById('dj-name').value.trim();
+      const res = await fetch(`/api/stations/${currentShortcode}/djs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password, display_name }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        toast(`Added DJ "${data.username}"`);
+        document.getElementById('dj-user').value = '';
+        document.getElementById('dj-pass').value = '';
+        document.getElementById('dj-name').value = '';
+        loadDjs();
+      } else {
+        toast(data.error || 'Failed to add DJ');
+      }
+    }
+
+    async function loadWebhooks() {
+      const res = await fetch(`/api/stations/${currentShortcode}/webhooks`);
+      const list = await res.json();
+      const tbody = document.getElementById('wh-rows');
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="3" class="muted">No webhooks configured.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map((w) =>
+        `<tr><td>${w.name}</td><td>${w.kind}</td><td class="muted">${(w.events || []).join(', ')}</td></tr>`
+      ).join('');
+    }
+
+    async function createWebhook() {
+      const name = document.getElementById('wh-name').value.trim();
+      const kind = document.getElementById('wh-kind').value;
+      const url = document.getElementById('wh-url').value.trim();
+      const res = await fetch(`/api/stations/${currentShortcode}/webhooks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, kind, url }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        toast(`Added webhook "${data.name}"`);
+        document.getElementById('wh-name').value = '';
+        document.getElementById('wh-url').value = '';
+        loadWebhooks();
+      } else {
+        toast(data.error || 'Failed to add webhook');
+      }
     }
 
     async function uploadMedia() {

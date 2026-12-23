@@ -22,6 +22,9 @@ async fn main() {
         .parse()
         .expect("invalid RUSTCAST_BIND address");
 
+    let jwt_secret = env::var("RUSTCAST_JWT_SECRET")
+        .unwrap_or_else(|_| "change-me-in-production-rustcast-jwt-secret".to_string());
+
     let mut fallback_station = StationConfig::default_station();
     if let Ok(media_dir) = env::var("RUSTCAST_MEDIA_DIR") {
         fallback_station.media_dir = media_dir;
@@ -64,7 +67,7 @@ async fn main() {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let state = AppState::new(db, stations.clone(), liq_cfg);
+    let state = AppState::new(db, stations.clone(), liq_cfg, jwt_secret);
 
     if auto_start {
         for station in &stations {

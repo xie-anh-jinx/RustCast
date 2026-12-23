@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Utc};
 use rustcast_core::{
-    AudioFormat, CreateStationInput, Playlist, RustCastError, SongHistoryEntry, StationConfig,
-    Track,
+    AudioFormat, CreateStationInput, DjAccount, Playlist, RustCastError, SongHistoryEntry,
+    StationConfig, Track, User, UserRole, Webhook, WebhookKind,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
@@ -124,6 +124,86 @@ impl From<SongHistoryRow> for SongHistoryEntry {
             is_live: r.is_live,
             listeners: r.listeners,
             played_at: r.played_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct UserRow {
+    id: i64,
+    username: String,
+    email: String,
+    password_hash: String,
+    role: String,
+    created_at: DateTime<Utc>,
+}
+
+impl From<UserRow> for User {
+    fn from(r: UserRow) -> Self {
+        Self {
+            id: r.id as u64,
+            username: r.username,
+            email: r.email,
+            role: UserRole::from_str_lossy(&r.role),
+            created_at: r.created_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct DjAccountRow {
+    id: i64,
+    station_id: i64,
+    username: String,
+    password_hash: String,
+    display_name: String,
+    is_active: bool,
+    created_at: DateTime<Utc>,
+}
+
+impl From<DjAccountRow> for DjAccount {
+    fn from(r: DjAccountRow) -> Self {
+        Self {
+            id: r.id as u64,
+            station_id: r.station_id as u64,
+            username: r.username,
+            display_name: r.display_name,
+            is_active: r.is_active,
+            created_at: r.created_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct WebhookRow {
+    id: i64,
+    station_id: i64,
+    name: String,
+    kind: String,
+    url: String,
+    events: String,
+    is_enabled: bool,
+    created_at: DateTime<Utc>,
+}
+
+impl From<WebhookRow> for Webhook {
+    fn from(r: WebhookRow) -> Self {
+        let events = r
+            .events
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        Self {
+            id: r.id as u64,
+            station_id: r.station_id as u64,
+            name: r.name,
+            kind: WebhookKind::from_str_lossy(&r.kind),
+            url: r.url,
+            events,
+            is_enabled: r.is_enabled,
+            created_at: r.created_at,
         }
     }
 }
@@ -514,6 +594,228 @@ impl Database {
         .map_err(map_db_err)?;
 
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    // -------------------------------------------------------------------------
+    // Users (Admin / Station Manager / DJ Auth)
+    // -------------------------------------------------------------------------
+
+    pub async fn user_count(&self) -> Result<i64, RustCastError> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_db_err)
+    }
+
+    pub async fn create_user(
+        &self,
+        username: &str,
+        email: &str,
+        password_hash: &str,
+        role: UserRole,
+    ) -> Result<User, RustCastError> {
+        let row = sqlx::query_as::<_, UserRow>(
+            r#"
+            INSERT INTO users (username, email, password_hash, role)
+            VALUES ($1, $2, $3, $4)
+            RETURNING id, username, email, password_hash, role, created_at
+            "#,
+        )
+        .bind(username)
+        .bind(email)
+        .bind(password_hash)
+        .bind(role.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.into())
+    }
+
+    pub async fn get_user_with_hash_by_username(
+        &self,
+        username: &str,
+    ) -> Result<Option<(User, String)>, RustCastError> {
+        let row = sqlx::query_as::<_, UserRow>(
+            r#"
+            SELECT id, username, email, password_hash, role, created_at
+            FROM users
+            WHERE username = $1
+            "#,
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(|r| {
+            let hash = r.password_hash.clone();
+            (r.into(), hash)
+        }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Live DJ Accounts (Harbor Auth)
+    // -------------------------------------------------------------------------
+
+    pub async fn create_dj_account(
+        &self,
+        station_id: u64,
+        username: &str,
+        password_hash: &str,
+        display_name: &str,
+    ) -> Result<DjAccount, RustCastError> {
+        let row = sqlx::query_as::<_, DjAccountRow>(
+            r#"
+            INSERT INTO dj_accounts (station_id, username, password_hash, display_name)
+            VALUES ($1, $2, $3, $4)
+            RETURNING id, station_id, username, password_hash, display_name, is_active, created_at
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(username)
+        .bind(password_hash)
+        .bind(display_name)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.into())
+    }
+
+    pub async fn list_dj_accounts(&self, station_id: u64) -> Result<Vec<DjAccount>, RustCastError> {
+        let rows = sqlx::query_as::<_, DjAccountRow>(
+            r#"
+            SELECT id, station_id, username, password_hash, display_name, is_active, created_at
+            FROM dj_accounts
+            WHERE station_id = $1
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(station_id as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn get_active_dj_with_hash(
+        &self,
+        station_id: u64,
+        username: &str,
+    ) -> Result<Option<(DjAccount, String)>, RustCastError> {
+        let row = sqlx::query_as::<_, DjAccountRow>(
+            r#"
+            SELECT id, station_id, username, password_hash, display_name, is_active, created_at
+            FROM dj_accounts
+            WHERE station_id = $1 AND username = $2 AND is_active = TRUE
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(|r| {
+            let hash = r.password_hash.clone();
+            (r.into(), hash)
+        }))
+    }
+
+    pub async fn delete_dj_account(
+        &self,
+        station_id: u64,
+        dj_id: u64,
+    ) -> Result<bool, RustCastError> {
+        let res = sqlx::query("DELETE FROM dj_accounts WHERE id = $1 AND station_id = $2")
+            .bind(dj_id as i64)
+            .bind(station_id as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Webhooks
+    // -------------------------------------------------------------------------
+
+    pub async fn create_webhook(
+        &self,
+        station_id: u64,
+        name: &str,
+        kind: WebhookKind,
+        url: &str,
+        events: &[String],
+    ) -> Result<Webhook, RustCastError> {
+        let events_csv = if events.is_empty() {
+            "song_changed,live_connect,live_disconnect".to_string()
+        } else {
+            events.join(",")
+        };
+
+        let row = sqlx::query_as::<_, WebhookRow>(
+            r#"
+            INSERT INTO webhooks (station_id, name, kind, url, events)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING id, station_id, name, kind, url, events, is_enabled, created_at
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(name)
+        .bind(kind.as_str())
+        .bind(url)
+        .bind(events_csv)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.into())
+    }
+
+    pub async fn list_webhooks(&self, station_id: u64) -> Result<Vec<Webhook>, RustCastError> {
+        let rows = sqlx::query_as::<_, WebhookRow>(
+            r#"
+            SELECT id, station_id, name, kind, url, events, is_enabled, created_at
+            FROM webhooks
+            WHERE station_id = $1
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(station_id as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn list_enabled_webhooks_for_event(
+        &self,
+        station_id: u64,
+        event: &str,
+    ) -> Result<Vec<Webhook>, RustCastError> {
+        let all = self.list_webhooks(station_id).await?;
+        Ok(all
+            .into_iter()
+            .filter(|w| w.is_enabled && w.events.iter().any(|e| e == event || e == "*"))
+            .collect())
+    }
+
+    pub async fn delete_webhook(
+        &self,
+        station_id: u64,
+        webhook_id: u64,
+    ) -> Result<bool, RustCastError> {
+        let res = sqlx::query("DELETE FROM webhooks WHERE id = $1 AND station_id = $2")
+            .bind(webhook_id as i64)
+            .bind(station_id as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_err)?;
+        Ok(res.rows_affected() > 0)
     }
 }
 

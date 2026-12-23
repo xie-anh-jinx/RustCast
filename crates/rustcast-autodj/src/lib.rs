@@ -6,7 +6,10 @@ use async_trait::async_trait;
 use rustcast_core::{EngineStatus, RustCastError, Track};
 use std::collections::VecDeque;
 
-pub use liquidsoap::{render_liquidsoap_script, LiquidsoapConfig, LiquidsoapEngine};
+pub use liquidsoap::{
+    render_liquidsoap_script, render_m3u_playlist, write_m3u_playlist, LiquidsoapConfig,
+    LiquidsoapEngine,
+};
 
 /// Pluggable audio engine backend trait.
 ///

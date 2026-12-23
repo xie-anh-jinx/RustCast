@@ -43,17 +43,20 @@ Buka `http://127.0.0.1:8000` di browser untuk mengakses Web Player, pemilih mult
 
 ### Endpoint Utama
 - **UI & Health**: `GET /`, `GET /health`
+- **Auth (Argon2 + JWT)**: `POST /api/auth/setup`, `POST /api/auth/login`, `GET /api/auth/me`
 - **Streaming (Icecast-compatible)**: `GET /:mount` (support `Icy-MetaData: 1`), `PUT /:mount` (Basic Auth)
 - **NowPlaying & Real-Time SSE**: `GET /api/nowplaying`, `GET /api/nowplaying/:shortcode`, `GET /api/nowplaying/sse`
 - **Multi-Station CRUD**: `GET /api/stations`, `POST /api/stations`, `DELETE /api/stations/:shortcode`
 - **Liquidsoap Controls**: `GET /api/stations/:shortcode/liquidsoap/script`, `POST /api/stations/:shortcode/liquidsoap/{start,stop,skip}`
 - **Media Library**: `GET /api/stations/:shortcode/media`, `POST /api/stations/:shortcode/media/upload`, `POST /api/stations/:shortcode/media/scan`, `DELETE /api/stations/:shortcode/media/:track_id`
-- **Playlists**: `GET|POST /api/stations/:shortcode/playlists`, `GET|POST /api/stations/:shortcode/playlists/:playlist_id/tracks`
-- **History & Metadata**: `GET /api/stations/:shortcode/history`, `POST /api/internal/metadata`, `GET /admin/metadata`
+- **Playlists & M3U Export**: `GET|POST /api/stations/:shortcode/playlists`, `GET|POST /api/stations/:shortcode/playlists/:playlist_id/tracks`, `POST /api/stations/:shortcode/playlists/:playlist_id/export`
+- **Live DJ Harbor Accounts**: `GET|POST /api/stations/:shortcode/djs`, `DELETE /api/stations/:shortcode/djs/:dj_id`
+- **Outbound Webhooks**: `GET|POST /api/stations/:shortcode/webhooks`, `DELETE /api/stations/:shortcode/webhooks/:webhook_id`
+- **History & Internal Callbacks**: `GET /api/stations/:shortcode/history`, `POST /api/internal/{metadata,dj-auth,live}`, `GET /admin/metadata`
 
 ## Roadmap
 
 - [x] **Phase 1 — Core Streaming, SSE & Liquidsoap Engine**: Pluggable `AudioEngine` trait, generator `radio.liq` + process manager + telnet skip, HTTP/ICY ingest & zero-copy fan-out, API NowPlaying + SSE, Web Player UI.
 - [x] **Phase 2 — PostgreSQL Persistence & Media Library**: `rustcast-db` (`sqlx` + PostgreSQL migrations), multi-station CRUD dinamis, upload & scan metadata audio (`lofty`), playlists, dan `song_history`.
-- [ ] **Phase 3 — Auth, DJ Accounts & Webhooks**: Login admin/DJ (JWT/session), manajemen akun Live DJ Harbor di PostgreSQL, webhook Discord/Slack, dan penjadwalan playlist ke Liquidsoap.
+- [x] **Phase 3 — Auth, DJ Accounts, M3U Export & Webhooks**: Auth Argon2id + JWT Bearer, manajemen akun Live DJ Harbor di PostgreSQL + callback Liquidsoap (`dj-auth`, `live`), export playlist `.m3u`, dan outbound webhooks (Discord, Slack, Generic JSON).
 - [ ] **Phase 4 — Native Rust Passthrough/Mixer Engine (Opsional)**: Backend `AudioEngine` kedua berbasis Rust murni untuk VPS ultra-kecil tanpa Liquidsoap.

@@ -6,6 +6,7 @@ pub mod podcasts;
 pub mod public_ui;
 pub mod state;
 pub mod ui;
+pub mod webdj;
 pub mod webhooks;
 
 use axum::body::Body;
@@ -156,6 +157,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/public/:shortcode/playlist.m3u", get(public_playlist_m3u))
         .route("/public/:shortcode/playlist.pls", get(public_playlist_pls))
         .route("/public/:shortcode/schedule", get(public_schedule_page))
+        .route("/public/:shortcode/dj", get(webdj::webdj_page))
+        .route("/ws/dj/:shortcode", get(webdj::webdj_ws))
         .route("/public/:shortcode/ondemand", get(public_ondemand_list))
         .route(
             "/public/:shortcode/ondemand/:track_id/play",
@@ -3214,6 +3217,7 @@ mod tests {
             ("/api/system/audit-logs", "["),
             ("/api/system/backup", "\"exported_at\""),
             ("/public/rustcast/schedule", "Weekly Schedule"),
+            ("/public/rustcast/dj", "RustCast Web DJ Studio"),
             ("/public/rustcast/ondemand", "["),
             ("/api/stations/rustcast/recordings", "["),
         ] {

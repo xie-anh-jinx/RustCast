@@ -132,6 +132,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       <div class="row">
         <button onclick="window.open(`/public/${currentShortcode}`, '_blank')">Public Page</button>
         <button onclick="window.open(`/public/${currentShortcode}/embed`, '_blank')">Embed Player</button>
+        <button class="primary" onclick="window.open(`/public/${currentShortcode}/dj`, '_blank')">Web DJ Studio</button>
       </div>
     </div>
 

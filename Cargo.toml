@@ -17,7 +17,7 @@ description = "Lightweight, self-hosted web radio management & streaming suite w
 [workspace.dependencies]
 argon2 = "0.5"
 async-trait = "0.1"
-axum = { version = "0.7", features = ["multipart"] }
+axum = { version = "0.7", features = ["multipart", "ws"] }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }

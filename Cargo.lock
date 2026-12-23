@@ -1598,7 +1598,9 @@ name = "rustcast-autodj"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "rustcast-core",
+ "rustcast-stream",
  "serde",
  "thiserror 1.0.69",
  "tokio",

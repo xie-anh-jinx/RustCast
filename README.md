@@ -47,7 +47,7 @@ Buka `http://127.0.0.1:8000` di browser untuk mengakses Web Player, pemilih mult
 - **Streaming (Icecast-compatible)**: `GET /:mount` (support `Icy-MetaData: 1`), `PUT /:mount` (Basic Auth)
 - **NowPlaying & Real-Time SSE**: `GET /api/nowplaying`, `GET /api/nowplaying/:shortcode`, `GET /api/nowplaying/sse`
 - **Multi-Station CRUD**: `GET /api/stations`, `POST /api/stations`, `DELETE /api/stations/:shortcode`
-- **Liquidsoap Controls**: `GET /api/stations/:shortcode/liquidsoap/script`, `POST /api/stations/:shortcode/liquidsoap/{start,stop,skip}`
+- **Audio Engine Controls**: `GET /api/stations/:shortcode/engine/config`, `POST /api/stations/:shortcode/engine/{start,stop,skip,switch}` (mendukung `liquidsoap` & `native`; alias `/liquidsoap/*` tetap aktif)
 - **Media Library**: `GET /api/stations/:shortcode/media`, `POST /api/stations/:shortcode/media/upload`, `POST /api/stations/:shortcode/media/scan`, `DELETE /api/stations/:shortcode/media/:track_id`
 - **Playlists & M3U Export**: `GET|POST /api/stations/:shortcode/playlists`, `GET|POST /api/stations/:shortcode/playlists/:playlist_id/tracks`, `POST /api/stations/:shortcode/playlists/:playlist_id/export`
 - **Live DJ Harbor Accounts**: `GET|POST /api/stations/:shortcode/djs`, `DELETE /api/stations/:shortcode/djs/:dj_id`
@@ -59,4 +59,4 @@ Buka `http://127.0.0.1:8000` di browser untuk mengakses Web Player, pemilih mult
 - [x] **Phase 1 — Core Streaming, SSE & Liquidsoap Engine**: Pluggable `AudioEngine` trait, generator `radio.liq` + process manager + telnet skip, HTTP/ICY ingest & zero-copy fan-out, API NowPlaying + SSE, Web Player UI.
 - [x] **Phase 2 — PostgreSQL Persistence & Media Library**: `rustcast-db` (`sqlx` + PostgreSQL migrations), multi-station CRUD dinamis, upload & scan metadata audio (`lofty`), playlists, dan `song_history`.
 - [x] **Phase 3 — Auth, DJ Accounts, M3U Export & Webhooks**: Auth Argon2id + JWT Bearer, manajemen akun Live DJ Harbor di PostgreSQL + callback Liquidsoap (`dj-auth`, `live`), export playlist `.m3u`, dan outbound webhooks (Discord, Slack, Generic JSON).
-- [ ] **Phase 4 — Native Rust Passthrough/Mixer Engine (Opsional)**: Backend `AudioEngine` kedua berbasis Rust murni untuk VPS ultra-kecil tanpa Liquidsoap.
+- [x] **Phase 4 — Native Rust Passthrough Engine**: Backend `AudioEngine` kedua (`NativePassthroughEngine`) berbasis Rust murni dengan stripping ID3v2/ID3v1, bitrate pacing akurat, instant skip, serta switching runtime `liquidsoap` ↔ `native` via API & Web UI.

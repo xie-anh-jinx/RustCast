@@ -1,7 +1,7 @@
 use rustcast_autodj::LiquidsoapConfig;
 use rustcast_core::StationConfig;
 use rustcast_db::Database;
-use rustcast_server::state::AppState;
+use rustcast_server::state::{AppState, EngineKind};
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -63,11 +63,15 @@ async fn main() {
         }
     };
 
+    let default_engine = env::var("RUSTCAST_AUDIO_ENGINE")
+        .map(|v| EngineKind::from_str_lossy(&v))
+        .unwrap_or(EngineKind::Liquidsoap);
+
     let auto_start = env::var("RUSTCAST_AUTO_START")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let state = AppState::new(db, stations.clone(), liq_cfg, jwt_secret);
+    let state = AppState::new(db, stations.clone(), liq_cfg, default_engine, jwt_secret);
 
     if auto_start {
         for station in &stations {

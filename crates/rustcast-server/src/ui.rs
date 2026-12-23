@@ -93,10 +93,14 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       <audio id="player" controls preload="none" src="/radio.mp3"></audio>
 
       <div class="row">
-        <button class="primary" onclick="controlEngine('start')">Start Liquidsoap</button>
-        <button onclick="controlEngine('stop')">Stop Liquidsoap</button>
+        <select id="engine-select" onchange="switchEngine(this.value)">
+          <option value="liquidsoap">Engine: Liquidsoap</option>
+          <option value="native">Engine: Native Rust Passthrough</option>
+        </select>
+        <button class="primary" onclick="controlEngine('start')">Start Engine</button>
+        <button onclick="controlEngine('stop')">Stop Engine</button>
         <button onclick="controlEngine('skip')">Skip Track</button>
-        <button onclick="toggleScript()">View radio.liq</button>
+        <button onclick="toggleScript()">View Config</button>
       </div>
       <div id="toast"></div>
       <pre id="liq-script"></pre>
@@ -426,9 +430,21 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       }
     }
 
+    async function switchEngine(engine) {
+      toast(`Switching audio engine to ${engine}...`);
+      const res = await fetch(`/api/stations/${currentShortcode}/engine/switch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ engine }),
+      });
+      const data = await res.json();
+      toast(data.message || JSON.stringify(data));
+      document.getElementById('liq-script').style.display = 'none';
+    }
+
     async function controlEngine(action) {
       toast(`Running ${action}...`);
-      const res = await fetch(`/api/stations/${currentShortcode}/liquidsoap/${action}`, { method: 'POST' });
+      const res = await fetch(`/api/stations/${currentShortcode}/engine/${action}`, { method: 'POST' });
       const data = await res.json();
       toast(data.message || JSON.stringify(data));
     }
@@ -436,7 +452,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     async function toggleScript() {
       const pre = document.getElementById('liq-script');
       if (pre.style.display === 'block') { pre.style.display = 'none'; return; }
-      const res = await fetch(`/api/stations/${currentShortcode}/liquidsoap/script`);
+      const res = await fetch(`/api/stations/${currentShortcode}/engine/config`);
       pre.textContent = await res.text();
       pre.style.display = 'block';
     }

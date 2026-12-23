@@ -47,7 +47,27 @@ pub fn build_router(state: AppState) -> Router {
         // Multi-station CRUD
         .route("/api/stations", get(list_stations).post(create_station))
         .route("/api/stations/:shortcode", delete(delete_station))
-        // Liquidsoap controls
+        // Audio engine controls (unified + Liquidsoap aliases)
+        .route(
+            "/api/stations/:shortcode/engine/config",
+            get(get_liquidsoap_script),
+        )
+        .route(
+            "/api/stations/:shortcode/engine/start",
+            post(start_liquidsoap),
+        )
+        .route(
+            "/api/stations/:shortcode/engine/stop",
+            post(stop_liquidsoap),
+        )
+        .route(
+            "/api/stations/:shortcode/engine/skip",
+            post(skip_liquidsoap),
+        )
+        .route(
+            "/api/stations/:shortcode/engine/switch",
+            post(switch_audio_engine),
+        )
         .route(
             "/api/stations/:shortcode/liquidsoap/script",
             get(get_liquidsoap_script),
@@ -443,12 +463,13 @@ async fn start_liquidsoap(
     Path(shortcode): Path<String>,
 ) -> Result<(StatusCode, Json<ActionResponse>), StatusCode> {
     let engine = state.engine(&shortcode).ok_or(StatusCode::NOT_FOUND)?;
+    let engine_name = engine.name();
     match engine.start().await {
         Ok(status) => Ok((
             StatusCode::OK,
             Json(ActionResponse {
                 ok: true,
-                message: format!("Liquidsoap started for '{shortcode}'"),
+                message: format!("Engine '{engine_name}' started for '{shortcode}'"),
                 status: Some(status),
             }),
         )),
@@ -468,10 +489,11 @@ async fn stop_liquidsoap(
     Path(shortcode): Path<String>,
 ) -> Result<Json<ActionResponse>, StatusCode> {
     let engine = state.engine(&shortcode).ok_or(StatusCode::NOT_FOUND)?;
+    let engine_name = engine.name();
     let _ = engine.stop().await;
     Ok(Json(ActionResponse {
         ok: true,
-        message: format!("Liquidsoap stopped for '{shortcode}'"),
+        message: format!("Engine '{engine_name}' stopped for '{shortcode}'"),
         status: Some(EngineStatus::Stopped),
     }))
 }
@@ -499,6 +521,29 @@ async fn skip_liquidsoap(
             }),
         )),
     }
+}
+
+#[derive(Deserialize)]
+struct SwitchEnginePayload {
+    engine: String,
+}
+
+async fn switch_audio_engine(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Json(payload): Json<SwitchEnginePayload>,
+) -> Result<Json<ActionResponse>, StatusCode> {
+    let kind = state::EngineKind::from_str_lossy(&payload.engine);
+    let next = state
+        .switch_engine(&shortcode, kind)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    Ok(Json(ActionResponse {
+        ok: true,
+        message: format!("Switched '{shortcode}' audio engine to '{}'", next.name()),
+        status: Some(next.status().await),
+    }))
 }
 
 // -----------------------------------------------------------------------------
@@ -1399,6 +1444,7 @@ mod tests {
             None,
             vec![station.clone()],
             LiquidsoapConfig::default(),
+            state::EngineKind::Liquidsoap,
             "test-jwt-secret".into(),
         );
         let app = build_router(state.clone());
@@ -1438,5 +1484,19 @@ mod tests {
         tcp2.read_to_string(&mut resp2).await.unwrap();
         assert!(resp2.contains("200 OK"));
         assert!(state.hub.by_shortcode("rustcast").unwrap().now_playing().is_live);
+
+        // 3. Switch audio engine at runtime from liquidsoap -> native_passthrough
+        let switch_body = r#"{"engine":"native"}"#;
+        let switch_req = format!(
+            "POST /api/stations/rustcast/engine/switch HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            switch_body.len(),
+            switch_body
+        );
+        let mut tcp3 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp3.write_all(switch_req.as_bytes()).await.unwrap();
+        let mut resp3 = String::new();
+        tcp3.read_to_string(&mut resp3).await.unwrap();
+        assert!(resp3.contains("200 OK"));
+        assert_eq!(state.engine("rustcast").unwrap().name(), "native_passthrough");
     }
 }

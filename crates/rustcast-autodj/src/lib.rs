@@ -1,6 +1,7 @@
 //! Pluggable AutoDJ engine abstractions and Liquidsoap integration for RustCast.
 
 pub mod liquidsoap;
+pub mod native;
 
 use async_trait::async_trait;
 use rustcast_core::{EngineStatus, RustCastError, Track};
@@ -10,6 +11,7 @@ pub use liquidsoap::{
     render_liquidsoap_script, render_m3u_playlist, write_m3u_playlist, LiquidsoapConfig,
     LiquidsoapEngine,
 };
+pub use native::{strip_id3v1_trailer, strip_id3v2_header, NativePassthroughEngine};
 
 /// Pluggable audio engine backend trait.
 ///

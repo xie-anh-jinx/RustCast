@@ -1,12 +1,30 @@
-//! Shared application state for RustCast server (PostgreSQL + dynamic mounts + Liquidsoap + Auth).
+//! Shared application state for RustCast server (PostgreSQL + dynamic mounts + pluggable AudioEngine).
 
-use rustcast_autodj::{AudioEngine, LiquidsoapConfig, LiquidsoapEngine};
+use rustcast_autodj::{AudioEngine, LiquidsoapConfig, LiquidsoapEngine, NativePassthroughEngine};
 use rustcast_core::StationConfig;
 use rustcast_db::Database;
-use rustcast_stream::MountHub;
+use rustcast_stream::{MountHub, MountState};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+
+/// Selectable AutoDJ engine backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineKind {
+    Liquidsoap,
+    Native,
+}
+
+impl EngineKind {
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "native" | "native_passthrough" | "rust" => Self::Native,
+            _ => Self::Liquidsoap,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -14,6 +32,7 @@ pub struct AppState {
     pub hub: MountHub,
     pub engines: Arc<RwLock<HashMap<String, Arc<dyn AudioEngine>>>>,
     pub liq_cfg: LiquidsoapConfig,
+    pub default_engine: EngineKind,
     pub jwt_secret: String,
     pub http_client: reqwest::Client,
 }
@@ -23,12 +42,14 @@ impl AppState {
         db: Option<Database>,
         stations: Vec<StationConfig>,
         liq_cfg: LiquidsoapConfig,
+        default_engine: EngineKind,
         jwt_secret: String,
     ) -> Self {
+        let hub = MountHub::new(stations);
         let mut engines: HashMap<String, Arc<dyn AudioEngine>> = HashMap::new();
-        for station in &stations {
-            let engine = LiquidsoapEngine::new(station.clone(), liq_cfg.clone());
-            engines.insert(station.shortcode.clone(), Arc::new(engine));
+        for mount in hub.mounts() {
+            let engine = build_engine(default_engine, &mount, &liq_cfg);
+            engines.insert(mount.station.shortcode.clone(), engine);
         }
 
         let http_client = reqwest::Client::builder()
@@ -38,9 +59,10 @@ impl AppState {
 
         Self {
             db,
-            hub: MountHub::new(stations),
+            hub,
             engines: Arc::new(RwLock::new(engines)),
             liq_cfg,
+            default_engine,
             jwt_secret,
             http_client,
         }
@@ -48,12 +70,37 @@ impl AppState {
 
     /// Dynamically registers a newly created station in the mount hub and engine map.
     pub fn register_station(&self, station: StationConfig) {
-        let engine = Arc::new(LiquidsoapEngine::new(station.clone(), self.liq_cfg.clone()));
+        let mount = self.hub.add_station(station);
+        let engine = build_engine(self.default_engine, &mount, &self.liq_cfg);
         self.engines
             .write()
             .expect("engines lock poisoned")
-            .insert(station.shortcode.clone(), engine);
-        self.hub.add_station(station);
+            .insert(mount.station.shortcode.clone(), engine);
+    }
+
+    /// Switches a station's audio engine backend at runtime (stops the previous engine first).
+    pub async fn switch_engine(
+        &self,
+        shortcode: &str,
+        kind: EngineKind,
+    ) -> Option<Arc<dyn AudioEngine>> {
+        let mount = self.hub.by_shortcode(shortcode)?;
+        let previous = self
+            .engines
+            .read()
+            .expect("engines lock poisoned")
+            .get(shortcode)
+            .cloned();
+        if let Some(prev) = previous {
+            let _ = prev.stop().await;
+        }
+
+        let next = build_engine(kind, &mount, &self.liq_cfg);
+        self.engines
+            .write()
+            .expect("engines lock poisoned")
+            .insert(shortcode.to_string(), Arc::clone(&next));
+        Some(next)
     }
 
     /// Removes a station from both the mount hub and engine registry.
@@ -75,5 +122,22 @@ impl AppState {
             .expect("engines lock poisoned")
             .get(shortcode)
             .cloned()
+    }
+}
+
+fn build_engine(
+    kind: EngineKind,
+    mount: &Arc<MountState>,
+    liq_cfg: &LiquidsoapConfig,
+) -> Arc<dyn AudioEngine> {
+    match kind {
+        EngineKind::Liquidsoap => Arc::new(LiquidsoapEngine::new(
+            mount.station.clone(),
+            liq_cfg.clone(),
+        )),
+        EngineKind::Native => Arc::new(NativePassthroughEngine::new(
+            mount.station.clone(),
+            Arc::clone(mount),
+        )),
     }
 }

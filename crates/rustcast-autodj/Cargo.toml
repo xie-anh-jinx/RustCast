@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+bytes.workspace = true
 rustcast-core = { path = "../rustcast-core" }
+rustcast-stream = { path = "../rustcast-stream" }
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

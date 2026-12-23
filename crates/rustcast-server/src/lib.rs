@@ -19,10 +19,10 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use rustcast_core::{
-    AnalyticsSummary, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount, EngineStatus,
-    ListenerSession, NowPlaying, Playlist, PlaylistType, Podcast, PodcastEpisode, RelayProtocol,
-    RemoteRelay, SongHistoryEntry, SongRequestView, StationConfig, StationMount, TopSongReport,
-    Track, User, UserRole, Webhook, WebhookKind,
+    AnalyticsSummary, ApiKey, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount,
+    EngineStatus, ListenerSession, NowPlaying, Playlist, PlaylistType, Podcast, PodcastEpisode,
+    RelayProtocol, RemoteRelay, SongHistoryEntry, SongRequestView, StationConfig, StationMount,
+    TopSongReport, Track, User, UserRole, Webhook, WebhookKind,
 };
 use rustcast_stream::{IcyInterleaver, DEFAULT_ICY_METAINT};
 use serde::{Deserialize, Serialize};
@@ -120,8 +120,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/stations/:shortcode/podcasts/:podcast_id/episodes/:episode_id",
             delete(delete_podcast_episode),
         )
-        // System backup export (protected)
+        // System backup & API keys management (protected)
         .route("/api/system/backup", get(export_system_backup))
+        .route("/api/auth/keys", get(list_api_keys).post(create_api_key))
+        .route("/api/auth/keys/:key_id", delete(delete_api_key))
         // Live DJ Harbor accounts mutations
         .route("/api/stations/:shortcode/djs", post(create_dj))
         .route("/api/stations/:shortcode/djs/:dj_id", delete(delete_dj))
@@ -222,14 +224,23 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Middleware enforcing JWT Bearer authentication on admin mutating endpoints when enabled.
+/// Middleware enforcing JWT Bearer or `X-API-Key` authentication on admin endpoints when enabled.
 async fn require_admin_auth(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     if state.require_auth {
-        auth::extract_bearer_claims(req.headers(), &state.jwt_secret)?;
+        if auth::extract_bearer_claims(req.headers(), &state.jwt_secret).is_ok() {
+            return Ok(next.run(req).await);
+        }
+        if let (Some(db), Some(raw_key)) = (&state.db, auth::extract_api_key(req.headers())) {
+            let hash = auth::hash_api_key(&raw_key);
+            if let Ok(Some(_api_key)) = db.verify_api_key_hash(&hash).await {
+                return Ok(next.run(req).await);
+            }
+        }
+        return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(next.run(req).await)
 }
@@ -368,6 +379,94 @@ async fn auth_me(
 ) -> Result<Json<auth::Claims>, StatusCode> {
     let claims = auth::extract_bearer_claims(&headers, &state.jwt_secret)?;
     Ok(Json(claims))
+}
+
+async fn list_api_keys(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ApiKey>>, (StatusCode, Json<ApiError>)> {
+    let Some(db) = &state.db else {
+        return Ok(Json(vec![]));
+    };
+    let keys = db
+        .list_api_keys()
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(keys))
+}
+
+#[derive(Deserialize)]
+struct CreateApiKeyPayload {
+    name: String,
+    role: Option<UserRole>,
+}
+
+#[derive(Serialize)]
+struct CreateApiKeyResponse {
+    api_key: ApiKey,
+    secret: String,
+}
+
+async fn create_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateApiKeyPayload>,
+) -> Result<(StatusCode, Json<CreateApiKeyResponse>), (StatusCode, Json<ApiError>)> {
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    if payload.name.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "API key name is required"));
+    }
+
+    let user_id = auth::extract_bearer_claims(&headers, &state.jwt_secret)
+        .ok()
+        .map(|c| c.sub);
+    let (raw, prefix, hash) = auth::generate_api_key();
+    let api_key = db
+        .create_api_key(
+            user_id,
+            payload.name.trim(),
+            &prefix,
+            &hash,
+            payload.role.unwrap_or(UserRole::Admin),
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    record_audit(&state, "admin", "api_key.create", &api_key.name, &prefix).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateApiKeyResponse {
+            api_key,
+            secret: raw,
+        }),
+    ))
+}
+
+async fn delete_api_key(
+    State(state): State<AppState>,
+    Path(key_id): Path<u64>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    if db
+        .delete_api_key(key_id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        record_audit(&state, "admin", "api_key.delete", &key_id.to_string(), "").await;
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(err_resp(
+            StatusCode::NOT_FOUND,
+            format!("API key {key_id} not found"),
+        ))
+    }
 }
 
 // -----------------------------------------------------------------------------

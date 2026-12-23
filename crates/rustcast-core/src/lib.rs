@@ -429,6 +429,18 @@ pub struct AuditLogEntry {
     pub created_at: DateTime<Utc>,
 }
 
+/// API key record for programmatic access via `X-API-Key` header (hash is never serialized).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKey {
+    pub id: u64,
+    pub user_id: Option<u64>,
+    pub name: String,
+    pub key_prefix: String,
+    pub role: UserRole,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Real-time "Now Playing" snapshot for a station.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NowPlaying {

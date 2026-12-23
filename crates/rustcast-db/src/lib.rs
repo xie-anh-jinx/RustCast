@@ -2,10 +2,10 @@
 
 use chrono::{DateTime, Utc};
 use rustcast_core::{
-    AnalyticsSummary, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount, ListenerSession,
-    Playlist, PlaylistType, Podcast, PodcastEpisode, RelayProtocol, RemoteRelay, RustCastError,
-    SongHistoryEntry, SongRequestView, StationConfig, StationMount, TopSongReport, Track, User,
-    UserRole, Webhook, WebhookKind,
+    AnalyticsSummary, ApiKey, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount,
+    ListenerSession, Playlist, PlaylistType, Podcast, PodcastEpisode, RelayProtocol, RemoteRelay,
+    RustCastError, SongHistoryEntry, SongRequestView, StationConfig, StationMount, TopSongReport,
+    Track, User, UserRole, Webhook, WebhookKind,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
@@ -414,6 +414,31 @@ impl From<AuditLogRow> for AuditLogEntry {
             action: r.action,
             target: r.target,
             details: r.details,
+            created_at: r.created_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct ApiKeyRow {
+    id: i64,
+    user_id: Option<i64>,
+    name: String,
+    key_prefix: String,
+    role: String,
+    last_used_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+}
+
+impl From<ApiKeyRow> for ApiKey {
+    fn from(r: ApiKeyRow) -> Self {
+        Self {
+            id: r.id as u64,
+            user_id: r.user_id.map(|v| v as u64),
+            name: r.name,
+            key_prefix: r.key_prefix,
+            role: UserRole::from_str_lossy(&r.role),
+            last_used_at: r.last_used_at,
             created_at: r.created_at,
         }
     }
@@ -1732,6 +1757,78 @@ impl Database {
         .map_err(map_db_err)?;
 
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 9: API Keys (X-API-Key)
+    // -------------------------------------------------------------------------
+
+    pub async fn create_api_key(
+        &self,
+        user_id: Option<u64>,
+        name: &str,
+        key_prefix: &str,
+        key_hash: &str,
+        role: UserRole,
+    ) -> Result<ApiKey, RustCastError> {
+        let row = sqlx::query_as::<_, ApiKeyRow>(
+            r#"
+            INSERT INTO api_keys (user_id, name, key_prefix, key_hash, role)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING id, user_id, name, key_prefix, role, last_used_at, created_at
+            "#,
+        )
+        .bind(user_id.map(|v| v as i64))
+        .bind(name)
+        .bind(key_prefix)
+        .bind(key_hash)
+        .bind(role.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.into())
+    }
+
+    pub async fn list_api_keys(&self) -> Result<Vec<ApiKey>, RustCastError> {
+        let rows = sqlx::query_as::<_, ApiKeyRow>(
+            r#"
+            SELECT id, user_id, name, key_prefix, role, last_used_at, created_at
+            FROM api_keys
+            ORDER BY id DESC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn verify_api_key_hash(&self, key_hash: &str) -> Result<Option<ApiKey>, RustCastError> {
+        let row = sqlx::query_as::<_, ApiKeyRow>(
+            r#"
+            UPDATE api_keys
+            SET last_used_at = NOW()
+            WHERE key_hash = $1
+            RETURNING id, user_id, name, key_prefix, role, last_used_at, created_at
+            "#,
+        )
+        .bind(key_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn delete_api_key(&self, key_id: u64) -> Result<bool, RustCastError> {
+        let res = sqlx::query("DELETE FROM api_keys WHERE id = $1")
+            .bind(key_id as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_err)?;
+        Ok(res.rows_affected() > 0)
     }
 }
 

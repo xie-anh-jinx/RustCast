@@ -489,6 +489,15 @@ pub struct LiveRecording {
     pub recorded_at: DateTime<Utc>,
 }
 
+/// Aggregated listener reaction score for Best & Worst Performing Songs report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SongReactionReport {
+    pub stream_title: String,
+    pub likes: i64,
+    pub dislikes: i64,
+    pub score: i64,
+}
+
 /// Real-time "Now Playing" snapshot for a station.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NowPlaying {

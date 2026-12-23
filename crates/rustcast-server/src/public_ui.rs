@@ -103,6 +103,8 @@ pub fn render_public_station_page(station: &StationConfig) -> String {
         <a class="btn" href="/public/{shortcode}/playlist.m3u">Download .M3U</a>
         <a class="btn" href="/public/{shortcode}/playlist.pls">Download .PLS</a>
         <a class="btn" href="/public/{shortcode}/schedule">Weekly Schedule</a>
+        <button onclick="reactSong('like')">&#128077; Like</button>
+        <button onclick="reactSong('dislike')">&#128078; Dislike</button>
         <a class="btn" href="/public/{shortcode}/embed" target="_blank">Open Embed Widget</a>
         <a class="btn" href="/api/nowplaying/azura/{shortcode}" target="_blank">NowPlaying JSON</a>
       </div>
@@ -166,6 +168,17 @@ pub fn render_public_station_page(station: &StationConfig) -> String {
       const res = await fetch(`/api/stations/${{shortcode}}/requests/${{trackId}}`, {{ method: 'POST' }});
       const data = await res.json();
       msg.textContent = data.message || data.error || 'Done';
+    }}
+
+    async function reactSong(reaction) {{
+      const msg = document.getElementById('msg');
+      const res = await fetch(`/api/stations/${{shortcode}}/reactions`, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ reaction }}),
+      }});
+      const data = await res.json();
+      msg.textContent = data.message || data.error || 'Thanks for voting!';
     }}
 
     async function loadHistory() {{

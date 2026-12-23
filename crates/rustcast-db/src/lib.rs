@@ -4,8 +4,9 @@ use chrono::{DateTime, Utc};
 use rustcast_core::{
     AnalyticsSummary, ApiKey, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount,
     ListenerSession, LiveRecording, Playlist, PlaylistType, Podcast, PodcastEpisode, RelayProtocol,
-    RemoteRelay, RustCastError, SongHistoryEntry, SongRequestView, StationConfig,
-    StationDspSettings, StationMount, TopSongReport, Track, User, UserRole, Webhook, WebhookKind,
+    RemoteRelay, RustCastError, SongHistoryEntry, SongReactionReport, SongRequestView,
+    StationConfig, StationDspSettings, StationMount, TopSongReport, Track, User, UserRole,
+    Webhook, WebhookKind,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
@@ -88,6 +89,25 @@ impl From<LiveRecordingRow> for LiveRecording {
             file_size: r.file_size.max(0) as u64,
             duration_secs: r.duration_secs.max(0) as u64,
             recorded_at: r.recorded_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct SongReactionReportRow {
+    stream_title: String,
+    likes: i64,
+    dislikes: i64,
+    score: i64,
+}
+
+impl From<SongReactionReportRow> for SongReactionReport {
+    fn from(r: SongReactionReportRow) -> Self {
+        Self {
+            stream_title: r.stream_title,
+            likes: r.likes,
+            dislikes: r.dislikes,
+            score: r.score,
         }
     }
 }
@@ -1984,6 +2004,61 @@ impl Database {
         .map_err(map_db_err)?;
 
         Ok(row.map(Into::into))
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 12: Listener Song Reactions
+    // -------------------------------------------------------------------------
+
+    pub async fn record_song_reaction(
+        &self,
+        station_id: u64,
+        stream_title: &str,
+        reaction: i16,
+        client_ip: &str,
+    ) -> Result<(), RustCastError> {
+        sqlx::query(
+            r#"
+            INSERT INTO song_reactions (station_id, stream_title, reaction, client_ip)
+            VALUES ($1, $2, $3, $4)
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(stream_title)
+        .bind(reaction)
+        .bind(client_ip)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+        Ok(())
+    }
+
+    pub async fn song_reaction_report(
+        &self,
+        station_id: u64,
+        limit: i64,
+    ) -> Result<Vec<SongReactionReport>, RustCastError> {
+        let rows = sqlx::query_as::<_, SongReactionReportRow>(
+            r#"
+            SELECT
+                stream_title,
+                COUNT(*) FILTER (WHERE reaction > 0)::BIGINT AS likes,
+                COUNT(*) FILTER (WHERE reaction < 0)::BIGINT AS dislikes,
+                COALESCE(SUM(reaction), 0)::BIGINT AS score
+            FROM song_reactions
+            WHERE station_id = $1
+            GROUP BY stream_title
+            ORDER BY score DESC, likes DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(limit.clamp(1, 100))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 }
 

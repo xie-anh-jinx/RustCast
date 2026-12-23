@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod media;
+pub mod metrics;
 pub mod podcasts;
 pub mod public_ui;
 pub mod state;
@@ -22,8 +23,9 @@ use futures_util::StreamExt;
 use rustcast_core::{
     AnalyticsSummary, ApiKey, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount,
     EngineStatus, ListenerSession, LiveRecording, NowPlaying, Playlist, PlaylistType, Podcast,
-    PodcastEpisode, RelayProtocol, RemoteRelay, SongHistoryEntry, SongRequestView, StationConfig,
-    StationDspSettings, StationMount, TopSongReport, Track, User, UserRole, Webhook, WebhookKind,
+    PodcastEpisode, RelayProtocol, RemoteRelay, SongHistoryEntry, SongReactionReport,
+    SongRequestView, StationConfig, StationDspSettings, StationMount, TopSongReport, Track, User,
+    UserRole, Webhook, WebhookKind,
 };
 use rustcast_stream::{IcyInterleaver, DEFAULT_ICY_METAINT};
 use serde::{Deserialize, Serialize};
@@ -126,8 +128,9 @@ pub fn build_router(state: AppState) -> Router {
             "/api/stations/:shortcode/settings/dsp",
             axum::routing::put(update_station_dsp_settings),
         )
-        // System backup & API keys management (protected)
+        // System backup/restore & API keys management (protected)
         .route("/api/system/backup", get(export_system_backup))
+        .route("/api/system/restore", post(import_system_backup))
         .route("/api/auth/keys", get(list_api_keys).post(create_api_key))
         .route("/api/auth/keys/:key_id", delete(delete_api_key))
         // Live DJ Harbor accounts mutations
@@ -147,6 +150,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_handler))
         .route("/health", get(health_handler))
+        .route("/metrics", get(metrics::prometheus_metrics))
         // Authentication (Argon2 + JWT)
         .route("/api/auth/setup", post(auth_setup))
         .route("/api/auth/login", post(auth_login))
@@ -225,6 +229,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/stations/:shortcode/analytics/top-songs",
             get(station_analytics_top_songs),
+        )
+        .route(
+            "/api/stations/:shortcode/analytics/reactions",
+            get(station_reaction_report),
+        )
+        .route(
+            "/api/stations/:shortcode/reactions",
+            post(submit_song_reaction),
         )
         .route("/api/system/audit-logs", get(list_audit_logs))
         .route("/api/stations/:shortcode/djs", get(list_djs))
@@ -2077,19 +2089,24 @@ async fn list_audit_logs(
     Ok(Json(logs))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct StationBackupBundle {
     station: StationConfig,
+    #[serde(default)]
     playlists: Vec<Playlist>,
+    #[serde(default)]
     mounts: Vec<StationMount>,
+    #[serde(default)]
     relays: Vec<RemoteRelay>,
+    #[serde(default)]
     webhooks: Vec<Webhook>,
+    #[serde(default)]
     podcasts: Vec<Podcast>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct SystemBackupPayload {
-    version: &'static str,
+    version: String,
     exported_at: chrono::DateTime<chrono::Utc>,
     stations: Vec<StationBackupBundle>,
 }
@@ -2134,7 +2151,7 @@ async fn export_system_backup(
     }
 
     let payload = SystemBackupPayload {
-        version: env!("CARGO_PKG_VERSION"),
+        version: env!("CARGO_PKG_VERSION").to_string(),
         exported_at: chrono::Utc::now(),
         stations: bundles,
     };
@@ -2152,6 +2169,228 @@ async fn export_system_backup(
         ],
         json,
     ))
+}
+
+#[derive(Serialize)]
+struct RestoreResult {
+    ok: bool,
+    stations_restored: usize,
+    playlists_restored: usize,
+    mounts_restored: usize,
+    webhooks_restored: usize,
+    podcasts_restored: usize,
+}
+
+/// Restores stations, playlists, mounts, webhooks, and podcasts from a JSON backup snapshot.
+async fn import_system_backup(
+    State(state): State<AppState>,
+    Json(backup): Json<SystemBackupPayload>,
+) -> Result<Json<RestoreResult>, (StatusCode, Json<ApiError>)> {
+    let mut stations_restored = 0usize;
+    let mut playlists_restored = 0usize;
+    let mut mounts_restored = 0usize;
+    let mut webhooks_restored = 0usize;
+    let mut podcasts_restored = 0usize;
+
+    for bundle in backup.stations {
+        let st = bundle.station;
+        if state.hub.by_shortcode(&st.shortcode).is_none() {
+            let created = if let Some(db) = &state.db {
+                db.create_station(&CreateStationInput {
+                    name: st.name.clone(),
+                    shortcode: st.shortcode.clone(),
+                    description: st.description.clone(),
+                    mount_path: Some(st.mount_path.clone()),
+                    format: Some(st.format),
+                    bitrate_kbps: Some(st.bitrate_kbps),
+                    media_dir: Some(st.media_dir.clone()),
+                    source_password: None,
+                    harbor_port: Some(st.harbor_port),
+                    harbor_password: None,
+                    telnet_port: Some(st.telnet_port),
+                    crossfade_secs: Some(st.crossfade_secs),
+                })
+                .await
+                .ok()
+            } else {
+                Some(st.clone())
+            };
+
+            if let Some(restored_st) = created {
+                let _ = tokio::fs::create_dir_all(&restored_st.media_dir).await;
+                state.register_station(restored_st.clone());
+                stations_restored += 1;
+
+                if let Some(db) = &state.db {
+                    for pl in bundle.playlists {
+                        if db
+                            .create_playlist_advanced(
+                                restored_st.id,
+                                &pl.name,
+                                pl.weight,
+                                pl.playlist_type,
+                                pl.play_per_songs,
+                                pl.play_per_minutes,
+                                pl.play_per_hour_minute,
+                                pl.schedule_start_time.as_deref(),
+                                pl.schedule_end_time.as_deref(),
+                                &pl.schedule_days,
+                                pl.is_jingle,
+                                pl.schedule_cron.as_deref(),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            playlists_restored += 1;
+                        }
+                    }
+                    for m in bundle.mounts {
+                        if db
+                            .create_mount(
+                                restored_st.id,
+                                &m.name,
+                                &m.mount_path,
+                                m.format,
+                                m.bitrate_kbps,
+                                m.is_default,
+                                m.is_public,
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            state.hub.add_extra_mount(
+                                &restored_st,
+                                m.mount_path,
+                                m.format,
+                                m.bitrate_kbps,
+                            );
+                            mounts_restored += 1;
+                        }
+                    }
+                    for wh in bundle.webhooks {
+                        if db
+                            .create_webhook(restored_st.id, &wh.name, wh.kind, &wh.url, &wh.events)
+                            .await
+                            .is_ok()
+                        {
+                            webhooks_restored += 1;
+                        }
+                    }
+                    for pod in bundle.podcasts {
+                        if db
+                            .create_podcast(
+                                restored_st.id,
+                                &pod.title,
+                                &pod.description,
+                                &pod.author,
+                                &pod.email,
+                                &pod.language,
+                                &pod.category,
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            podcasts_restored += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    record_audit(
+        &state,
+        "admin",
+        "system.restore",
+        "backup",
+        &format!("stations={stations_restored}"),
+    )
+    .await;
+
+    Ok(Json(RestoreResult {
+        ok: true,
+        stations_restored,
+        playlists_restored,
+        mounts_restored,
+        webhooks_restored,
+        podcasts_restored,
+    }))
+}
+
+#[derive(Deserialize)]
+struct SongReactionPayload {
+    reaction: String,
+    stream_title: Option<String>,
+}
+
+async fn submit_song_reaction(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    headers: HeaderMap,
+    Json(payload): Json<SongReactionPayload>,
+) -> Result<Json<ActionResponse>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let val: i16 = match payload.reaction.trim().to_ascii_lowercase().as_str() {
+        "like" | "up" | "1" | "+1" => 1,
+        "dislike" | "down" | "-1" => -1,
+        _ => {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "reaction must be 'like' or 'dislike'",
+            ))
+        }
+    };
+
+    let title = payload
+        .stream_title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| mount.current_stream_title());
+    let client_ip = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .unwrap_or("local");
+
+    if let Some(db) = &state.db {
+        db.record_song_reaction(mount.station.id, &title, val, client_ip)
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+
+    Ok(Json(ActionResponse {
+        ok: true,
+        message: format!(
+            "Recorded {} for \"{title}\"",
+            if val > 0 { "like" } else { "dislike" }
+        ),
+        status: None,
+    }))
+}
+
+async fn station_reaction_report(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Query(query): Query<AnalyticsWindowQuery>,
+) -> Result<Json<Vec<SongReactionReport>>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let Some(db) = &state.db else {
+        return Ok(Json(vec![]));
+    };
+
+    let report = db
+        .song_reaction_report(mount.station.id, query.limit.unwrap_or(20))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(report))
 }
 
 // -----------------------------------------------------------------------------
@@ -3216,6 +3455,8 @@ mod tests {
             ("/api/stations/rustcast/analytics/top-songs", "["),
             ("/api/system/audit-logs", "["),
             ("/api/system/backup", "\"exported_at\""),
+            ("/metrics", "rustcast_active_listeners_total"),
+            ("/api/stations/rustcast/analytics/reactions", "["),
             ("/public/rustcast/schedule", "Weekly Schedule"),
             ("/public/rustcast/dj", "RustCast Web DJ Studio"),
             ("/public/rustcast/ondemand", "["),

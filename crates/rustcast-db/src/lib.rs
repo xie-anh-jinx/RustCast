@@ -1326,6 +1326,61 @@ impl Database {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    pub async fn get_song_request(
+        &self,
+        station_id: u64,
+        request_id: u64,
+    ) -> Result<Option<SongRequestView>, RustCastError> {
+        let row = sqlx::query_as::<_, SongRequestRow>(
+            r#"
+            SELECT r.id, r.station_id, r.track_id, t.title, t.artist, t.album,
+                   t.file_path, t.duration_secs, r.status, r.requested_at
+            FROM song_requests r
+            INNER JOIN tracks t ON t.id = r.track_id
+            WHERE r.id = $1 AND r.station_id = $2
+            "#,
+        )
+        .bind(request_id as i64)
+        .bind(station_id as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn mark_song_request_status(
+        &self,
+        station_id: u64,
+        request_id: u64,
+        status: &str,
+    ) -> Result<bool, RustCastError> {
+        let res = sqlx::query(
+            "UPDATE song_requests SET status = $3 WHERE id = $1 AND station_id = $2",
+        )
+        .bind(request_id as i64)
+        .bind(station_id as i64)
+        .bind(status)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_song_request(
+        &self,
+        station_id: u64,
+        request_id: u64,
+    ) -> Result<bool, RustCastError> {
+        let res = sqlx::query("DELETE FROM song_requests WHERE id = $1 AND station_id = $2")
+            .bind(request_id as i64)
+            .bind(station_id as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
     // -------------------------------------------------------------------------
     // Multi-Mount Points
     // -------------------------------------------------------------------------

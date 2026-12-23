@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tracing::{info, warn};
 
-/// JSON control messages sent from the browser Web DJ client to RustCast.
+/// JSON control messages sent from browser Web DJ or `app-web3radio/LiveBroadcast.jsx`.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WebDjClientMsg {
@@ -22,11 +22,25 @@ pub enum WebDjClientMsg {
         username: String,
         password: String,
     },
+    /// `app-web3radio/LiveBroadcast.jsx` handshake message.
+    Init {
+        title: Option<String>,
+        artist: Option<String>,
+        #[serde(rename = "mimeType")]
+        mime_type: Option<String>,
+        password: Option<String>,
+    },
     Metadata {
         artist: Option<String>,
         title: Option<String>,
         stream_title: Option<String>,
     },
+    /// `app-web3radio/LiveBroadcast.jsx` live metadata update.
+    UpdateMetadata {
+        artist: Option<String>,
+        title: Option<String>,
+    },
+    Stop,
     Ping,
 }
 
@@ -35,6 +49,8 @@ pub enum WebDjClientMsg {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WebDjServerMsg {
     AuthOk { station: String, dj: String },
+    Connected { mount: String },
+    Disconnected,
     AuthError { error: String },
     MetadataOk { stream_title: String },
     Pong,
@@ -65,6 +81,21 @@ pub async fn webdj_ws(
     Ok(ws.on_upgrade(move |socket| handle_webdj_socket(state, shortcode, socket)))
 }
 
+/// Drop-in WebSocket relay alias (`/ws/relay`) for `app-web3radio/LiveBroadcast.jsx` (uses default station).
+pub async fn webdj_relay_ws(
+    State(state): State<AppState>,
+    ws: WebSocketUpgrade,
+) -> Result<impl IntoResponse, StatusCode> {
+    let mount = state
+        .hub
+        .mounts()
+        .into_iter()
+        .next()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let shortcode = mount.station.shortcode.clone();
+    Ok(ws.on_upgrade(move |socket| handle_webdj_socket(state, shortcode, socket)))
+}
+
 async fn authenticate_webdj(
     state: &AppState,
     station: &StationConfig,
@@ -87,8 +118,8 @@ async fn handle_webdj_socket(state: AppState, shortcode: String, mut socket: Web
         return;
     };
 
-    // 1. Wait for initial auth text frame
-    let dj_name = match socket.recv().await {
+    // 1. Wait for initial auth (RustCast Web DJ) OR init (app-web3radio LiveBroadcast.jsx) frame
+    let (dj_name, initial_title) = match socket.recv().await {
         Some(Ok(Message::Text(text))) => match serde_json::from_str::<WebDjClientMsg>(&text) {
             Ok(WebDjClientMsg::Auth { username, password }) => {
                 if authenticate_webdj(&state, &mount.station, &username, &password).await {
@@ -103,7 +134,7 @@ async fn handle_webdj_socket(state: AppState, shortcode: String, mut socket: Web
                     })
                     .unwrap_or_default();
                     let _ = socket.send(Message::Text(ok_msg)).await;
-                    dj
+                    (dj, "Live Web DJ Set".to_string())
                 } else {
                     let err_msg = serde_json::to_string(&WebDjServerMsg::AuthError {
                         error: "invalid DJ credentials".into(),
@@ -113,9 +144,39 @@ async fn handle_webdj_socket(state: AppState, shortcode: String, mut socket: Web
                     return;
                 }
             }
+            Ok(WebDjClientMsg::Init {
+                title,
+                artist,
+                mime_type: _,
+                password,
+            }) => {
+                if state.require_auth {
+                    let pass = password.unwrap_or_default();
+                    if !authenticate_webdj(&state, &mount.station, "dj", &pass).await {
+                        let err_msg = serde_json::to_string(&WebDjServerMsg::AuthError {
+                            error: "invalid DJ credentials".into(),
+                        })
+                        .unwrap_or_default();
+                        let _ = socket.send(Message::Text(err_msg)).await;
+                        return;
+                    }
+                }
+                let dj = artist
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Web3Radio DJ".to_string());
+                let track_title = title
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Live DJ Set".to_string());
+                let conn_msg = serde_json::to_string(&WebDjServerMsg::Connected {
+                    mount: mount.station.mount_path.clone(),
+                })
+                .unwrap_or_default();
+                let _ = socket.send(Message::Text(conn_msg)).await;
+                (dj, track_title)
+            }
             _ => {
                 let err_msg = serde_json::to_string(&WebDjServerMsg::AuthError {
-                    error: "first message must be auth".into(),
+                    error: "first message must be auth or init".into(),
                 })
                 .unwrap_or_default();
                 let _ = socket.send(Message::Text(err_msg)).await;
@@ -129,7 +190,7 @@ async fn handle_webdj_socket(state: AppState, shortcode: String, mut socket: Web
     mount.set_online(true);
     let np_start = mount.update_metadata(
         Some(dj_name.clone()),
-        Some("Live Web DJ Set".to_string()),
+        Some(initial_title),
         None,
         Some(true),
     );
@@ -195,6 +256,28 @@ async fn handle_webdj_socket(state: AppState, shortcode: String, mut socket: Web
                     })
                     .unwrap_or_default();
                     let _ = socket.send(Message::Text(ack)).await;
+                }
+                Ok(WebDjClientMsg::UpdateMetadata { artist, title }) => {
+                    let np = mount.update_metadata(artist, title, None, Some(true));
+                    if let Some(db) = &state.db {
+                        let _ = db
+                            .record_song_history(
+                                mount.station.id,
+                                &np.stream_title,
+                                np.artist.as_deref(),
+                                np.title.as_deref(),
+                                true,
+                                np.listener_count as i32,
+                            )
+                            .await;
+                    }
+                    dispatch_event_webhooks(&state, mount.station.id, "song_changed", &np).await;
+                }
+                Ok(WebDjClientMsg::Stop) => {
+                    let disc = serde_json::to_string(&WebDjServerMsg::Disconnected)
+                        .unwrap_or_default();
+                    let _ = socket.send(Message::Text(disc)).await;
+                    break;
                 }
                 Ok(WebDjClientMsg::Ping) => {
                     let pong = serde_json::to_string(&WebDjServerMsg::Pong).unwrap_or_default();

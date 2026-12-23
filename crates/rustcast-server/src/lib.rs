@@ -1,6 +1,7 @@
 //! Axum HTTP control plane, PostgreSQL APIs, Auth, DJ Harbor, Webhooks, SSE, and ICY streaming server.
 
 pub mod auth;
+pub mod azura_compat;
 pub mod media;
 pub mod metrics;
 pub mod podcasts;
@@ -133,6 +134,40 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/system/restore", post(import_system_backup))
         .route("/api/auth/keys", get(list_api_keys).post(create_api_key))
         .route("/api/auth/keys/:key_id", delete(delete_api_key))
+        // Phase 14: AzuraCast Drop-in Protected Admin Routes (for app-web3radio)
+        .route(
+            "/api/station/:id/files",
+            post(azura_compat::azura_upload_file_base64)
+                .layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
+        )
+        .route(
+            "/api/station/:id/queue/:item_id",
+            delete(azura_compat::azura_delete_queue_or_request),
+        )
+        .route(
+            "/api/station/:id/requests/:request_id/approve",
+            post(azura_compat::azura_approve_request),
+        )
+        .route(
+            "/api/station/:id/requests/:request_id",
+            delete(azura_compat::azura_delete_queue_or_request),
+        )
+        .route(
+            "/api/station/:id/backend/skip",
+            post(azura_compat::azura_backend_skip),
+        )
+        .route(
+            "/api/station/:id/backend/restart",
+            post(azura_compat::azura_backend_restart),
+        )
+        .route(
+            "/api/station/:id/backend/autodj",
+            post(azura_compat::azura_backend_toggle_autodj),
+        )
+        .route(
+            "/api/station/:id/backend/metadata",
+            post(azura_compat::azura_backend_metadata),
+        )
         // Live DJ Harbor accounts mutations
         .route("/api/stations/:shortcode/djs", post(create_dj))
         .route("/api/stations/:shortcode/djs/:dj_id", delete(delete_dj))
@@ -163,6 +198,39 @@ pub fn build_router(state: AppState) -> Router {
         .route("/public/:shortcode/schedule", get(public_schedule_page))
         .route("/public/:shortcode/dj", get(webdj::webdj_page))
         .route("/ws/dj/:shortcode", get(webdj::webdj_ws))
+        .route("/ws/relay", get(webdj::webdj_relay_ws))
+        .route(
+            "/stream-relay/metadata",
+            get(azura_compat::stream_relay_metadata),
+        )
+        .route("/metadata", get(azura_compat::stream_relay_metadata))
+        .route("/listen/:shortcode/:mount", get(stream_listener_alias))
+        // Phase 14: AzuraCast Drop-in Public/Read Routes (for app-web3radio)
+        .route("/api/station/:id", get(azura_compat::azura_get_station))
+        .route(
+            "/api/station/:id/listeners",
+            get(azura_compat::azura_get_listeners),
+        )
+        .route(
+            "/api/station/:id/history",
+            get(azura_compat::azura_get_history),
+        )
+        .route(
+            "/api/station/:id/queue",
+            get(azura_compat::azura_get_queue),
+        )
+        .route(
+            "/api/station/:id/files",
+            get(azura_compat::azura_list_files),
+        )
+        .route(
+            "/api/station/:id/requests",
+            get(azura_compat::azura_list_requests),
+        )
+        .route(
+            "/api/station/:id/request/:song_id",
+            post(azura_compat::azura_submit_request),
+        )
         .route("/public/:shortcode/ondemand", get(public_ondemand_list))
         .route(
             "/public/:shortcode/ondemand/:track_id/play",
@@ -185,7 +253,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/nowplaying", get(nowplaying_all))
         .route("/api/nowplaying/sse", get(nowplaying_sse))
         .route("/api/nowplaying/azura/:shortcode", get(nowplaying_azura))
-        .route("/api/nowplaying/:shortcode", get(nowplaying_single))
+        .route("/api/nowplaying/:shortcode", get(azura_compat::azura_nowplaying))
         .route("/api/stations", get(list_stations))
         .route("/api/stations/:shortcode/art/:track_id", get(station_album_art))
         .route("/api/stations/:shortcode/requests", get(list_requestable_tracks))
@@ -507,17 +575,6 @@ async fn delete_api_key(
 
 async fn nowplaying_all(State(state): State<AppState>) -> Json<Vec<NowPlaying>> {
     Json(state.hub.all_now_playing())
-}
-
-async fn nowplaying_single(
-    State(state): State<AppState>,
-    Path(shortcode): Path<String>,
-) -> Result<Json<NowPlaying>, StatusCode> {
-    let mount = state
-        .hub
-        .by_shortcode(&shortcode)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(mount.now_playing()))
 }
 
 // -----------------------------------------------------------------------------
@@ -3110,6 +3167,15 @@ async fn stream_ingest(
     Ok(StatusCode::OK)
 }
 
+/// AzuraCast-compatible `/listen/:shortcode/:mount` alias forwarding to `stream_listener`.
+async fn stream_listener_alias(
+    State(state): State<AppState>,
+    Path((_shortcode, mount_segment)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    stream_listener(State(state), Path(mount_segment), headers).await
+}
+
 /// HTTP/ICY listener endpoint (`GET /radio.mp3`) with zero-copy fan-out and optional ICY metadata.
 async fn stream_listener(
     State(state): State<AppState>,
@@ -3488,6 +3554,14 @@ mod tests {
             ("/public/rustcast/dj", "RustCast Web DJ Studio"),
             ("/public/rustcast/ondemand", "["),
             ("/api/stations/rustcast/recordings", "["),
+            ("/api/nowplaying/1", "\"listen_url\""),
+            ("/api/station/1", "\"shortcode\":\"rustcast\""),
+            ("/api/station/1/files", "\"rows\""),
+            ("/api/station/1/requests", "["),
+            ("/api/station/1/queue", "["),
+            ("/api/station/1/history", "["),
+            ("/api/station/1/listeners", "["),
+            ("/stream-relay/metadata", "\"live\""),
         ] {
             let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
             let req = format!("GET {path} HTTP/1.1\r\nHost: localhost:8000\r\nConnection: close\r\n\r\n");

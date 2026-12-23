@@ -384,6 +384,51 @@ pub struct PodcastEpisode {
     pub created_at: DateTime<Utc>,
 }
 
+/// Recorded listener streaming session for analytics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListenerSession {
+    pub id: u64,
+    pub station_id: u64,
+    pub mount_path: String,
+    pub client_ip: String,
+    pub user_agent: String,
+    pub connected_at: DateTime<Utc>,
+    pub disconnected_at: Option<DateTime<Utc>>,
+    pub duration_secs: u64,
+}
+
+/// Aggregated listener analytics for a station over a time window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalyticsSummary {
+    pub station_id: u64,
+    pub window_days: i64,
+    pub active_listeners: usize,
+    pub total_sessions: i64,
+    pub unique_ips: i64,
+    pub total_listening_secs: i64,
+    pub avg_session_secs: i64,
+}
+
+/// Aggregated play-count report for a track/title.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopSongReport {
+    pub stream_title: String,
+    pub play_count: i64,
+    pub avg_listeners: f64,
+    pub last_played_at: DateTime<Utc>,
+}
+
+/// System audit log entry recording administrative actions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub id: u64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub details: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Real-time "Now Playing" snapshot for a station.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NowPlaying {

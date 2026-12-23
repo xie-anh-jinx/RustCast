@@ -19,9 +19,10 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use rustcast_core::{
-    AudioFormat, CreateStationInput, DjAccount, EngineStatus, NowPlaying, Playlist, PlaylistType,
-    Podcast, PodcastEpisode, RelayProtocol, RemoteRelay, SongHistoryEntry, SongRequestView,
-    StationConfig, StationMount, Track, User, UserRole, Webhook, WebhookKind,
+    AnalyticsSummary, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount, EngineStatus,
+    ListenerSession, NowPlaying, Playlist, PlaylistType, Podcast, PodcastEpisode, RelayProtocol,
+    RemoteRelay, SongHistoryEntry, SongRequestView, StationConfig, StationMount, TopSongReport,
+    Track, User, UserRole, Webhook, WebhookKind,
 };
 use rustcast_stream::{IcyInterleaver, DEFAULT_ICY_METAINT};
 use serde::{Deserialize, Serialize};
@@ -119,6 +120,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/stations/:shortcode/podcasts/:podcast_id/episodes/:episode_id",
             delete(delete_podcast_episode),
         )
+        // System backup export (protected)
+        .route("/api/system/backup", get(export_system_backup))
         // Live DJ Harbor accounts mutations
         .route("/api/stations/:shortcode/djs", post(create_dj))
         .route("/api/stations/:shortcode/djs/:dj_id", delete(delete_dj))
@@ -188,6 +191,20 @@ pub fn build_router(state: AppState) -> Router {
             "/api/stations/:shortcode/podcasts/:podcast_id/episodes",
             get(list_podcast_episodes),
         )
+        // Phase 8: Analytics, Top Songs & System Audit Logs
+        .route(
+            "/api/stations/:shortcode/analytics/summary",
+            get(station_analytics_summary),
+        )
+        .route(
+            "/api/stations/:shortcode/analytics/listeners",
+            get(station_analytics_listeners),
+        )
+        .route(
+            "/api/stations/:shortcode/analytics/top-songs",
+            get(station_analytics_top_songs),
+        )
+        .route("/api/system/audit-logs", get(list_audit_logs))
         .route("/api/stations/:shortcode/djs", get(list_djs))
         .route("/api/stations/:shortcode/webhooks", get(list_webhooks))
         .route("/api/stations/:shortcode/history", get(station_history))
@@ -828,6 +845,7 @@ async fn create_station(
 
     let _ = tokio::fs::create_dir_all(&station.media_dir).await;
     state.register_station(station.clone());
+    record_audit(&state, "admin", "station.create", &station.shortcode, &station.mount_path).await;
     info!(shortcode = %station.shortcode, mount = %station.mount_path, "created new station");
     Ok((StatusCode::CREATED, Json(station)))
 }
@@ -850,6 +868,7 @@ async fn delete_station(
     }
 
     state.unregister_station(&shortcode).await;
+    record_audit(&state, "admin", "station.delete", &shortcode, "").await;
     info!(shortcode = %shortcode, "deleted station");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1822,6 +1841,194 @@ async fn serve_hls_file(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 
+// -----------------------------------------------------------------------------
+// Phase 8: Analytics, Top Songs Reports, Audit Logs, & System Backup Export
+// -----------------------------------------------------------------------------
+
+async fn record_audit(state: &AppState, actor: &str, action: &str, target: &str, details: &str) {
+    if let Some(db) = &state.db {
+        if let Err(err) = db.record_audit_log(actor, action, target, details).await {
+            warn!(error = %err, "failed to write audit log");
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AnalyticsWindowQuery {
+    days: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn station_analytics_summary(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Query(query): Query<AnalyticsWindowQuery>,
+) -> Result<Json<AnalyticsSummary>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let days = query.days.unwrap_or(7).clamp(1, 365);
+    let active = mount.listener_count();
+
+    if let Some(db) = &state.db {
+        let summary = db
+            .station_analytics_summary(mount.station.id, days, active)
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(Json(summary))
+    } else {
+        Ok(Json(AnalyticsSummary {
+            station_id: mount.station.id,
+            window_days: days,
+            active_listeners: active,
+            total_sessions: 0,
+            unique_ips: 0,
+            total_listening_secs: 0,
+            avg_session_secs: 0,
+        }))
+    }
+}
+
+async fn station_analytics_listeners(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Query(query): Query<AnalyticsWindowQuery>,
+) -> Result<Json<Vec<ListenerSession>>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let Some(db) = &state.db else {
+        return Ok(Json(vec![]));
+    };
+
+    let sessions = db
+        .list_recent_listener_sessions(mount.station.id, query.limit.unwrap_or(50))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(sessions))
+}
+
+async fn station_analytics_top_songs(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Query(query): Query<AnalyticsWindowQuery>,
+) -> Result<Json<Vec<TopSongReport>>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let Some(db) = &state.db else {
+        return Ok(Json(vec![]));
+    };
+
+    let report = db
+        .top_played_songs(
+            mount.station.id,
+            query.days.unwrap_or(30),
+            query.limit.unwrap_or(20),
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(report))
+}
+
+async fn list_audit_logs(
+    State(state): State<AppState>,
+    Query(query): Query<AnalyticsWindowQuery>,
+) -> Result<Json<Vec<AuditLogEntry>>, (StatusCode, Json<ApiError>)> {
+    let Some(db) = &state.db else {
+        return Ok(Json(vec![]));
+    };
+
+    let logs = db
+        .list_audit_logs(query.limit.unwrap_or(50))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(logs))
+}
+
+#[derive(Serialize)]
+struct StationBackupBundle {
+    station: StationConfig,
+    playlists: Vec<Playlist>,
+    mounts: Vec<StationMount>,
+    relays: Vec<RemoteRelay>,
+    webhooks: Vec<Webhook>,
+    podcasts: Vec<Podcast>,
+}
+
+#[derive(Serialize)]
+struct SystemBackupPayload {
+    version: &'static str,
+    exported_at: chrono::DateTime<chrono::Utc>,
+    stations: Vec<StationBackupBundle>,
+}
+
+/// Exports a portable JSON backup of RustCast stations, playlists, mounts, relays, webhooks, and podcasts.
+async fn export_system_backup(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let mut bundles = Vec::new();
+
+    if let Some(db) = &state.db {
+        let stations = db
+            .list_stations()
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        for st in stations {
+            let playlists = db.list_playlists(st.id).await.unwrap_or_default();
+            let mounts = db.list_mounts(st.id).await.unwrap_or_default();
+            let relays = db.list_relays(st.id).await.unwrap_or_default();
+            let webhooks = db.list_webhooks(st.id).await.unwrap_or_default();
+            let podcasts = db.list_podcasts(st.id).await.unwrap_or_default();
+            bundles.push(StationBackupBundle {
+                station: st,
+                playlists,
+                mounts,
+                relays,
+                webhooks,
+                podcasts,
+            });
+        }
+    } else {
+        for m in state.hub.mounts() {
+            bundles.push(StationBackupBundle {
+                station: m.station.clone(),
+                playlists: vec![],
+                mounts: vec![],
+                relays: vec![],
+                webhooks: vec![],
+                podcasts: vec![],
+            });
+        }
+    }
+
+    let payload = SystemBackupPayload {
+        version: env!("CARGO_PKG_VERSION"),
+        exported_at: chrono::Utc::now(),
+        stations: bundles,
+    };
+
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"rustcast-backup.json\"",
+            ),
+        ],
+        json,
+    ))
+}
+
 async fn list_playlist_tracks(
     State(state): State<AppState>,
     Path((_shortcode, playlist_id)): Path<(String, u64)>,
@@ -2357,6 +2564,36 @@ async fn stream_listener(
 
     let mut sub = mount.subscribe_listener();
 
+    let client_ip = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok()))
+        .map(str::trim)
+        .unwrap_or("unknown")
+        .to_string();
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect::<String>();
+
+    let db_for_session = state.db.clone();
+    let session_id = if let Some(db) = &db_for_session {
+        db.start_listener_session(
+            mount.station.id,
+            &mount.station.mount_path,
+            &client_ip,
+            &user_agent,
+        )
+        .await
+        .ok()
+    } else {
+        None
+    };
+
     let audio_stream = async_stream_body(move |tx| async move {
         let mut interleaver = wants_icy.then(|| IcyInterleaver::new(DEFAULT_ICY_METAINT));
         loop {
@@ -2379,6 +2616,9 @@ async fn stream_listener(
                 }
                 Err(RecvError::Closed) => break,
             }
+        }
+        if let (Some(db), Some(sid)) = (db_for_session, session_id) {
+            let _ = db.end_listener_session(sid).await;
         }
     });
 
@@ -2651,5 +2891,40 @@ mod tests {
         assert!(resp.contains("#EXTM3U"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn analytics_audit_and_backup_endpoints_work() {
+        let state = AppState::new(
+            None,
+            vec![StationConfig::default_station()],
+            LiquidsoapConfig::default(),
+            state::EngineKind::Native,
+            "test-secret".into(),
+            false,
+        );
+        let app = build_router(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        for (path, expected) in [
+            ("/api/stations/rustcast/analytics/summary?days=7", "\"window_days\":7"),
+            ("/api/stations/rustcast/analytics/listeners", "["),
+            ("/api/stations/rustcast/analytics/top-songs", "["),
+            ("/api/system/audit-logs", "["),
+            ("/api/system/backup", "\"exported_at\""),
+        ] {
+            let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!("GET {path} HTTP/1.1\r\nHost: localhost:8000\r\nConnection: close\r\n\r\n");
+            tcp.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            tcp.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.contains("200 OK"), "failed 200 OK for {path}: {resp}");
+            assert!(resp.contains(expected), "missing '{expected}' in {path}");
+        }
     }
 }

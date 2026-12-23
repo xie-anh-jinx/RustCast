@@ -2,9 +2,10 @@
 
 use chrono::{DateTime, Utc};
 use rustcast_core::{
-    AudioFormat, CreateStationInput, DjAccount, Playlist, PlaylistType, Podcast, PodcastEpisode,
-    RelayProtocol, RemoteRelay, RustCastError, SongHistoryEntry, SongRequestView, StationConfig,
-    StationMount, Track, User, UserRole, Webhook, WebhookKind,
+    AnalyticsSummary, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount, ListenerSession,
+    Playlist, PlaylistType, Podcast, PodcastEpisode, RelayProtocol, RemoteRelay, RustCastError,
+    SongHistoryEntry, SongRequestView, StationConfig, StationMount, TopSongReport, Track, User,
+    UserRole, Webhook, WebhookKind,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
@@ -344,6 +345,75 @@ impl From<PodcastEpisodeRow> for PodcastEpisode {
             mime_type: r.mime_type,
             duration_secs: r.duration_secs.max(0) as u64,
             published_at: r.published_at,
+            created_at: r.created_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct ListenerSessionRow {
+    id: i64,
+    station_id: i64,
+    mount_path: String,
+    client_ip: String,
+    user_agent: String,
+    connected_at: DateTime<Utc>,
+    disconnected_at: Option<DateTime<Utc>>,
+    duration_secs: i64,
+}
+
+impl From<ListenerSessionRow> for ListenerSession {
+    fn from(r: ListenerSessionRow) -> Self {
+        Self {
+            id: r.id as u64,
+            station_id: r.station_id as u64,
+            mount_path: r.mount_path,
+            client_ip: r.client_ip,
+            user_agent: r.user_agent,
+            connected_at: r.connected_at,
+            disconnected_at: r.disconnected_at,
+            duration_secs: r.duration_secs.max(0) as u64,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct TopSongRow {
+    stream_title: String,
+    play_count: i64,
+    avg_listeners: f64,
+    last_played_at: DateTime<Utc>,
+}
+
+impl From<TopSongRow> for TopSongReport {
+    fn from(r: TopSongRow) -> Self {
+        Self {
+            stream_title: r.stream_title,
+            play_count: r.play_count,
+            avg_listeners: r.avg_listeners,
+            last_played_at: r.last_played_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct AuditLogRow {
+    id: i64,
+    actor: String,
+    action: String,
+    target: String,
+    details: String,
+    created_at: DateTime<Utc>,
+}
+
+impl From<AuditLogRow> for AuditLogEntry {
+    fn from(r: AuditLogRow) -> Self {
+        Self {
+            id: r.id as u64,
+            actor: r.actor,
+            action: r.action,
+            target: r.target,
+            details: r.details,
             created_at: r.created_at,
         }
     }
@@ -1484,6 +1554,184 @@ impl Database {
             .await
             .map_err(map_db_err)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 8: Listener Analytics, Top Songs, & Audit Logs
+    // -------------------------------------------------------------------------
+
+    pub async fn start_listener_session(
+        &self,
+        station_id: u64,
+        mount_path: &str,
+        client_ip: &str,
+        user_agent: &str,
+    ) -> Result<i64, RustCastError> {
+        sqlx::query_scalar(
+            r#"
+            INSERT INTO listener_sessions (station_id, mount_path, client_ip, user_agent)
+            VALUES ($1, $2, $3, $4)
+            RETURNING id
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(mount_path)
+        .bind(client_ip)
+        .bind(user_agent)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)
+    }
+
+    pub async fn end_listener_session(&self, session_id: i64) -> Result<(), RustCastError> {
+        sqlx::query(
+            r#"
+            UPDATE listener_sessions
+            SET disconnected_at = NOW(),
+                duration_secs = GREATEST(0, EXTRACT(EPOCH FROM (NOW() - connected_at))::BIGINT)
+            WHERE id = $1
+            "#,
+        )
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+        Ok(())
+    }
+
+    pub async fn station_analytics_summary(
+        &self,
+        station_id: u64,
+        days: i64,
+        active_listeners: usize,
+    ) -> Result<AnalyticsSummary, RustCastError> {
+        let window_days = days.clamp(1, 365);
+        let row: (i64, i64, i64) = sqlx::query_as(
+            r#"
+            SELECT
+                COUNT(*)::BIGINT AS total_sessions,
+                COUNT(DISTINCT client_ip)::BIGINT AS unique_ips,
+                COALESCE(SUM(
+                    CASE
+                        WHEN disconnected_at IS NOT NULL THEN duration_secs
+                        ELSE GREATEST(0, EXTRACT(EPOCH FROM (NOW() - connected_at))::BIGINT)
+                    END
+                ), 0)::BIGINT AS total_listening_secs
+            FROM listener_sessions
+            WHERE station_id = $1
+              AND connected_at > NOW() - ($2 * INTERVAL '1 day')
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(window_days)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let avg_session_secs = if row.0 > 0 { row.2 / row.0 } else { 0 };
+        Ok(AnalyticsSummary {
+            station_id,
+            window_days,
+            active_listeners,
+            total_sessions: row.0,
+            unique_ips: row.1,
+            total_listening_secs: row.2,
+            avg_session_secs,
+        })
+    }
+
+    pub async fn list_recent_listener_sessions(
+        &self,
+        station_id: u64,
+        limit: i64,
+    ) -> Result<Vec<ListenerSession>, RustCastError> {
+        let rows = sqlx::query_as::<_, ListenerSessionRow>(
+            r#"
+            SELECT id, station_id, mount_path, client_ip, user_agent, connected_at, disconnected_at, duration_secs
+            FROM listener_sessions
+            WHERE station_id = $1
+            ORDER BY connected_at DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn top_played_songs(
+        &self,
+        station_id: u64,
+        days: i64,
+        limit: i64,
+    ) -> Result<Vec<TopSongReport>, RustCastError> {
+        let rows = sqlx::query_as::<_, TopSongRow>(
+            r#"
+            SELECT
+                stream_title,
+                COUNT(*)::BIGINT AS play_count,
+                COALESCE(AVG(listeners)::DOUBLE PRECISION, 0.0) AS avg_listeners,
+                MAX(played_at) AS last_played_at
+            FROM song_history
+            WHERE station_id = $1
+              AND played_at > NOW() - ($2 * INTERVAL '1 day')
+            GROUP BY stream_title
+            ORDER BY play_count DESC, last_played_at DESC
+            LIMIT $3
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(days.clamp(1, 365))
+        .bind(limit.clamp(1, 100))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn record_audit_log(
+        &self,
+        actor: &str,
+        action: &str,
+        target: &str,
+        details: &str,
+    ) -> Result<(), RustCastError> {
+        sqlx::query(
+            r#"
+            INSERT INTO audit_logs (actor, action, target, details)
+            VALUES ($1, $2, $3, $4)
+            "#,
+        )
+        .bind(actor)
+        .bind(action)
+        .bind(target)
+        .bind(details)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+        Ok(())
+    }
+
+    pub async fn list_audit_logs(&self, limit: i64) -> Result<Vec<AuditLogEntry>, RustCastError> {
+        let rows = sqlx::query_as::<_, AuditLogRow>(
+            r#"
+            SELECT id, actor, action, target, details, created_at
+            FROM audit_logs
+            ORDER BY created_at DESC
+            LIMIT $1
+            "#,
+        )
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 }
 

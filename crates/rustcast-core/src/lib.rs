@@ -354,6 +354,36 @@ pub struct SongRequestView {
     pub requested_at: DateTime<Utc>,
 }
 
+/// Podcast show belonging to a station.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Podcast {
+    pub id: u64,
+    pub station_id: u64,
+    pub title: String,
+    pub description: String,
+    pub author: String,
+    pub email: String,
+    pub language: String,
+    pub category: String,
+    pub is_published: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Individual audio episode within a [`Podcast`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PodcastEpisode {
+    pub id: u64,
+    pub podcast_id: u64,
+    pub title: String,
+    pub description: String,
+    pub file_path: String,
+    pub file_size: u64,
+    pub mime_type: String,
+    pub duration_secs: u64,
+    pub published_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Real-time "Now Playing" snapshot for a station.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NowPlaying {

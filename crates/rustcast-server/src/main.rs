@@ -33,6 +33,10 @@ async fn main() {
         fallback_station.source_password = source_pass;
     }
 
+    let enable_hls = env::var("RUSTCAST_ENABLE_HLS")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+
     let liq_cfg = LiquidsoapConfig {
         binary_path: env::var("RUSTCAST_LIQUIDSOAP_BIN").unwrap_or_else(|_| "liquidsoap".into()),
         rustcast_host: "127.0.0.1".to_string(),
@@ -40,6 +44,7 @@ async fn main() {
         data_dir: PathBuf::from(
             env::var("RUSTCAST_DATA_DIR").unwrap_or_else(|_| "data/stations".into()),
         ),
+        enable_hls,
     };
 
     let (db, stations) = match env::var("DATABASE_URL") {

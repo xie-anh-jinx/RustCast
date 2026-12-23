@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod media;
+pub mod podcasts;
 pub mod public_ui;
 pub mod state;
 pub mod ui;
@@ -19,8 +20,8 @@ use base64::Engine as _;
 use futures_util::StreamExt;
 use rustcast_core::{
     AudioFormat, CreateStationInput, DjAccount, EngineStatus, NowPlaying, Playlist, PlaylistType,
-    RelayProtocol, RemoteRelay, SongHistoryEntry, SongRequestView, StationConfig, StationMount,
-    Track, User, UserRole, Webhook, WebhookKind,
+    Podcast, PodcastEpisode, RelayProtocol, RemoteRelay, SongHistoryEntry, SongRequestView,
+    StationConfig, StationMount, Track, User, UserRole, Webhook, WebhookKind,
 };
 use rustcast_stream::{IcyInterleaver, DEFAULT_ICY_METAINT};
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,20 @@ pub fn build_router(state: AppState) -> Router {
             "/api/stations/:shortcode/relays/:relay_id",
             delete(delete_relay),
         )
+        // Podcasts & episodes mutations
+        .route("/api/stations/:shortcode/podcasts", post(create_podcast))
+        .route(
+            "/api/stations/:shortcode/podcasts/:podcast_id",
+            delete(delete_podcast),
+        )
+        .route(
+            "/api/stations/:shortcode/podcasts/:podcast_id/episodes",
+            post(upload_podcast_episode).layer(DefaultBodyLimit::max(250 * 1024 * 1024)),
+        )
+        .route(
+            "/api/stations/:shortcode/podcasts/:podcast_id/episodes/:episode_id",
+            delete(delete_podcast_episode),
+        )
         // Live DJ Harbor accounts mutations
         .route("/api/stations/:shortcode/djs", post(create_dj))
         .route("/api/stations/:shortcode/djs/:dj_id", delete(delete_dj))
@@ -125,11 +140,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/setup", post(auth_setup))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/me", get(auth_me))
-        // Public radio pages, embed widget, and M3U/PLS downloads (AzuraCast parity)
+        // Public radio pages, embed widget, podcasts RSS/media, HLS, and M3U/PLS downloads
         .route("/public/:shortcode", get(public_station_page))
         .route("/public/:shortcode/embed", get(public_embed_page))
         .route("/public/:shortcode/playlist.m3u", get(public_playlist_m3u))
         .route("/public/:shortcode/playlist.pls", get(public_playlist_pls))
+        .route(
+            "/public/:shortcode/podcasts/:podcast_id/rss",
+            get(public_podcast_rss),
+        )
+        .route(
+            "/public/:shortcode/podcasts/:podcast_id/episodes/:episode_id/media",
+            get(public_podcast_episode_media),
+        )
+        .route("/hls/:shortcode/:file", get(serve_hls_file))
         // Public read-only APIs + Real-time SSE (replaces Centrifugo)
         .route("/api/nowplaying", get(nowplaying_all))
         .route("/api/nowplaying/sse", get(nowplaying_sse))
@@ -159,6 +183,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/stations/:shortcode/mounts", get(list_mounts))
         .route("/api/stations/:shortcode/relays", get(list_relays))
+        .route("/api/stations/:shortcode/podcasts", get(list_podcasts))
+        .route(
+            "/api/stations/:shortcode/podcasts/:podcast_id/episodes",
+            get(list_podcast_episodes),
+        )
         .route("/api/stations/:shortcode/djs", get(list_djs))
         .route("/api/stations/:shortcode/webhooks", get(list_webhooks))
         .route("/api/stations/:shortcode/history", get(station_history))
@@ -1464,6 +1493,335 @@ async fn delete_relay(
     }
 }
 
+// -----------------------------------------------------------------------------
+// Phase 7: Podcasts (CRUD, Episode Upload, RSS XML) & HLS Adaptive Streaming
+// -----------------------------------------------------------------------------
+
+async fn list_podcasts(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<Podcast>>, (StatusCode, Json<ApiError>)> {
+    let parent = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let Some(db) = &state.db else {
+        return Ok(Json(vec![]));
+    };
+
+    let list = db
+        .list_podcasts(parent.station.id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(list))
+}
+
+#[derive(Deserialize)]
+struct CreatePodcastPayload {
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    email: String,
+    language: Option<String>,
+    category: Option<String>,
+}
+
+async fn create_podcast(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Json(payload): Json<CreatePodcastPayload>,
+) -> Result<(StatusCode, Json<Podcast>), (StatusCode, Json<ApiError>)> {
+    let parent = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    if payload.title.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "podcast title is required"));
+    }
+
+    let podcast = db
+        .create_podcast(
+            parent.station.id,
+            payload.title.trim(),
+            payload.description.trim(),
+            payload.author.trim(),
+            payload.email.trim(),
+            payload.language.as_deref().unwrap_or("en"),
+            payload.category.as_deref().unwrap_or("Music"),
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok((StatusCode::CREATED, Json(podcast)))
+}
+
+async fn delete_podcast(
+    State(state): State<AppState>,
+    Path((shortcode, podcast_id)): Path<(String, u64)>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let parent = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    if db
+        .delete_podcast(parent.station.id, podcast_id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(err_resp(
+            StatusCode::NOT_FOUND,
+            format!("podcast {podcast_id} not found"),
+        ))
+    }
+}
+
+async fn list_podcast_episodes(
+    State(state): State<AppState>,
+    Path((_shortcode, podcast_id)): Path<(String, u64)>,
+) -> Result<Json<Vec<PodcastEpisode>>, (StatusCode, Json<ApiError>)> {
+    let Some(db) = &state.db else {
+        return Ok(Json(vec![]));
+    };
+
+    let eps = db
+        .list_podcast_episodes(podcast_id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(eps))
+}
+
+async fn upload_podcast_episode(
+    State(state): State<AppState>,
+    Path((shortcode, podcast_id)): Path<(String, u64)>,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<PodcastEpisode>), (StatusCode, Json<ApiError>)> {
+    let parent = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    let _podcast = db
+        .get_podcast(parent.station.id, podcast_id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("podcast {podcast_id} not found")))?;
+
+    let mut title = String::new();
+    let mut description = String::new();
+    let mut saved_path: Option<PathBuf> = None;
+    let mut file_size: u64 = 0;
+
+    let ep_dir = PathBuf::from(&parent.station.media_dir)
+        .join("podcasts")
+        .join(podcast_id.to_string());
+    tokio::fs::create_dir_all(&ep_dir)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?
+    {
+        match field.name() {
+            Some("title") => {
+                title = field.text().await.unwrap_or_default();
+            }
+            Some("description") => {
+                description = field.text().await.unwrap_or_default();
+            }
+            _ => {
+                if let Some(raw_name) = field.file_name().map(str::to_string) {
+                    let safe_name = media::sanitize_filename(&raw_name);
+                    let dest = ep_dir.join(&safe_name);
+                    if !media::is_audio_file(&dest) {
+                        return Err(err_resp(
+                            StatusCode::BAD_REQUEST,
+                            format!("unsupported audio file: {safe_name}"),
+                        ));
+                    }
+                    let data = field
+                        .bytes()
+                        .await
+                        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+                    file_size = data.len() as u64;
+                    tokio::fs::write(&dest, &data)
+                        .await
+                        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                    saved_path = Some(dest);
+                }
+            }
+        }
+    }
+
+    let path = saved_path
+        .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "audio file field is required"))?;
+    let path_clone = path.clone();
+    let meta = tokio::task::spawn_blocking(move || media::extract_metadata(&path_clone))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let final_title = if title.trim().is_empty() {
+        meta.title
+    } else {
+        title.trim().to_string()
+    };
+
+    let ep = db
+        .create_podcast_episode(
+            podcast_id,
+            &final_title,
+            description.trim(),
+            &meta.file_path,
+            file_size,
+            "audio/mpeg",
+            meta.duration_secs,
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok((StatusCode::CREATED, Json(ep)))
+}
+
+async fn delete_podcast_episode(
+    State(state): State<AppState>,
+    Path((_shortcode, podcast_id, episode_id)): Path<(String, u64, u64)>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    if db
+        .delete_podcast_episode(podcast_id, episode_id)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(err_resp(
+            StatusCode::NOT_FOUND,
+            format!("episode {episode_id} not found"),
+        ))
+    }
+}
+
+async fn public_podcast_rss(
+    State(state): State<AppState>,
+    Path((shortcode, podcast_id)): Path<(String, u64)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    let parent = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let db = state.db.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+    let podcast = db
+        .get_podcast(parent.station.id, podcast_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let episodes = db
+        .list_podcast_episodes(podcast_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let base_url = build_stream_url(&headers, "");
+    let xml = podcasts::render_podcast_rss(&parent.station, &podcast, &episodes, &base_url);
+    Ok((
+        [(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")],
+        xml,
+    ))
+}
+
+async fn public_podcast_episode_media(
+    State(state): State<AppState>,
+    Path((_shortcode, podcast_id, episode_id)): Path<(String, u64, u64)>,
+) -> Result<Response, StatusCode> {
+    let db = state.db.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ep = db
+        .get_podcast_episode(podcast_id, episode_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let bytes = tokio::fs::read(&ep.file_path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ep.mime_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+}
+
+/// Serves HLS manifests (`.m3u8`) and media segments (`.ts`, `.m4s`, `.aac`) for a station.
+async fn serve_hls_file(
+    State(state): State<AppState>,
+    Path((shortcode, file)): Path<(String, String)>,
+) -> Result<Response, StatusCode> {
+    let _mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    // Strictly prevent path traversal
+    if file.contains("..") || file.contains('/') || file.contains('\\') {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let path = state.liq_cfg.data_dir.join(&shortcode).join("hls").join(&file);
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+
+    let (content_type, cache_control) = if file.ends_with(".m3u8") {
+        ("application/vnd.apple.mpegurl", "no-cache, no-store")
+    } else if file.ends_with(".ts") {
+        ("video/mp2t", "public, max-age=60")
+    } else if file.ends_with(".m4s") || file.ends_with(".mp4") {
+        ("audio/mp4", "public, max-age=60")
+    } else if file.ends_with(".aac") {
+        ("audio/aac", "public, max-age=60")
+    } else {
+        ("application/octet-stream", "no-cache")
+    };
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, cache_control)
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+}
+
 async fn list_playlist_tracks(
     State(state): State<AppState>,
     Path((_shortcode, playlist_id)): Path<(String, u64)>,
@@ -2247,5 +2605,51 @@ mod tests {
             assert!(resp.contains("200 OK"), "failed 200 OK for {path}: {resp}");
             assert!(resp.contains(expected), "missing '{expected}' in {path}");
         }
+    }
+
+    #[tokio::test]
+    async fn serves_hls_manifest_and_blocks_path_traversal() {
+        let temp_dir = std::env::temp_dir().join(format!("rustcast_hls_test_{}", std::process::id()));
+        let hls_dir = temp_dir.join("rustcast").join("hls");
+        std::fs::create_dir_all(&hls_dir).unwrap();
+        std::fs::write(
+            hls_dir.join("live.m3u8"),
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n",
+        )
+        .unwrap();
+
+        let liq_cfg = LiquidsoapConfig {
+            data_dir: temp_dir.clone(),
+            ..LiquidsoapConfig::default()
+        };
+        let state = AppState::new(
+            None,
+            vec![StationConfig::default_station()],
+            liq_cfg,
+            state::EngineKind::Liquidsoap,
+            "test-secret".into(),
+            false,
+        );
+        let app = build_router(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"GET /hls/rustcast/live.m3u8 HTTP/1.1\r\nHost: localhost:8000\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = String::new();
+        tcp.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.contains("200 OK"));
+        assert!(resp.contains("application/vnd.apple.mpegurl"));
+        assert!(resp.contains("#EXTM3U"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -2,9 +2,9 @@
 
 use chrono::{DateTime, Utc};
 use rustcast_core::{
-    AudioFormat, CreateStationInput, DjAccount, Playlist, PlaylistType, RelayProtocol,
-    RemoteRelay, RustCastError, SongHistoryEntry, SongRequestView, StationConfig, StationMount,
-    Track, User, UserRole, Webhook, WebhookKind,
+    AudioFormat, CreateStationInput, DjAccount, Playlist, PlaylistType, Podcast, PodcastEpisode,
+    RelayProtocol, RemoteRelay, RustCastError, SongHistoryEntry, SongRequestView, StationConfig,
+    StationMount, Track, User, UserRole, Webhook, WebhookKind,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
@@ -285,6 +285,68 @@ struct SongRequestRow {
     duration_secs: i64,
     status: String,
     requested_at: DateTime<Utc>,
+}
+
+#[derive(Debug, FromRow)]
+struct PodcastRow {
+    id: i64,
+    station_id: i64,
+    title: String,
+    description: String,
+    author: String,
+    email: String,
+    language: String,
+    category: String,
+    is_published: bool,
+    created_at: DateTime<Utc>,
+}
+
+impl From<PodcastRow> for Podcast {
+    fn from(r: PodcastRow) -> Self {
+        Self {
+            id: r.id as u64,
+            station_id: r.station_id as u64,
+            title: r.title,
+            description: r.description,
+            author: r.author,
+            email: r.email,
+            language: r.language,
+            category: r.category,
+            is_published: r.is_published,
+            created_at: r.created_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct PodcastEpisodeRow {
+    id: i64,
+    podcast_id: i64,
+    title: String,
+    description: String,
+    file_path: String,
+    file_size: i64,
+    mime_type: String,
+    duration_secs: i64,
+    published_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+}
+
+impl From<PodcastEpisodeRow> for PodcastEpisode {
+    fn from(r: PodcastEpisodeRow) -> Self {
+        Self {
+            id: r.id as u64,
+            podcast_id: r.podcast_id as u64,
+            title: r.title,
+            description: r.description,
+            file_path: r.file_path,
+            file_size: r.file_size.max(0) as u64,
+            mime_type: r.mime_type,
+            duration_secs: r.duration_secs.max(0) as u64,
+            published_at: r.published_at,
+            created_at: r.created_at,
+        }
+    }
 }
 
 impl From<SongRequestRow> for SongRequestView {
@@ -1243,6 +1305,181 @@ impl Database {
         let res = sqlx::query("DELETE FROM remote_relays WHERE id = $1 AND station_id = $2")
             .bind(relay_id as i64)
             .bind(station_id as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Podcasts & Episodes
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_podcast(
+        &self,
+        station_id: u64,
+        title: &str,
+        description: &str,
+        author: &str,
+        email: &str,
+        language: &str,
+        category: &str,
+    ) -> Result<Podcast, RustCastError> {
+        let row = sqlx::query_as::<_, PodcastRow>(
+            r#"
+            INSERT INTO podcasts (station_id, title, description, author, email, language, category)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            RETURNING id, station_id, title, description, author, email, language, category, is_published, created_at
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(title)
+        .bind(description)
+        .bind(author)
+        .bind(email)
+        .bind(language)
+        .bind(category)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.into())
+    }
+
+    pub async fn list_podcasts(&self, station_id: u64) -> Result<Vec<Podcast>, RustCastError> {
+        let rows = sqlx::query_as::<_, PodcastRow>(
+            r#"
+            SELECT id, station_id, title, description, author, email, language, category, is_published, created_at
+            FROM podcasts
+            WHERE station_id = $1
+            ORDER BY id DESC
+            "#,
+        )
+        .bind(station_id as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn get_podcast(
+        &self,
+        station_id: u64,
+        podcast_id: u64,
+    ) -> Result<Option<Podcast>, RustCastError> {
+        let row = sqlx::query_as::<_, PodcastRow>(
+            r#"
+            SELECT id, station_id, title, description, author, email, language, category, is_published, created_at
+            FROM podcasts
+            WHERE id = $1 AND station_id = $2
+            "#,
+        )
+        .bind(podcast_id as i64)
+        .bind(station_id as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn delete_podcast(
+        &self,
+        station_id: u64,
+        podcast_id: u64,
+    ) -> Result<bool, RustCastError> {
+        let res = sqlx::query("DELETE FROM podcasts WHERE id = $1 AND station_id = $2")
+            .bind(podcast_id as i64)
+            .bind(station_id as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_podcast_episode(
+        &self,
+        podcast_id: u64,
+        title: &str,
+        description: &str,
+        file_path: &str,
+        file_size: u64,
+        mime_type: &str,
+        duration_secs: u64,
+    ) -> Result<PodcastEpisode, RustCastError> {
+        let row = sqlx::query_as::<_, PodcastEpisodeRow>(
+            r#"
+            INSERT INTO podcast_episodes (podcast_id, title, description, file_path, file_size, mime_type, duration_secs)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            RETURNING id, podcast_id, title, description, file_path, file_size, mime_type, duration_secs, published_at, created_at
+            "#,
+        )
+        .bind(podcast_id as i64)
+        .bind(title)
+        .bind(description)
+        .bind(file_path)
+        .bind(file_size as i64)
+        .bind(mime_type)
+        .bind(duration_secs as i64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.into())
+    }
+
+    pub async fn list_podcast_episodes(
+        &self,
+        podcast_id: u64,
+    ) -> Result<Vec<PodcastEpisode>, RustCastError> {
+        let rows = sqlx::query_as::<_, PodcastEpisodeRow>(
+            r#"
+            SELECT id, podcast_id, title, description, file_path, file_size, mime_type, duration_secs, published_at, created_at
+            FROM podcast_episodes
+            WHERE podcast_id = $1
+            ORDER BY published_at DESC
+            "#,
+        )
+        .bind(podcast_id as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn get_podcast_episode(
+        &self,
+        podcast_id: u64,
+        episode_id: u64,
+    ) -> Result<Option<PodcastEpisode>, RustCastError> {
+        let row = sqlx::query_as::<_, PodcastEpisodeRow>(
+            r#"
+            SELECT id, podcast_id, title, description, file_path, file_size, mime_type, duration_secs, published_at, created_at
+            FROM podcast_episodes
+            WHERE id = $1 AND podcast_id = $2
+            "#,
+        )
+        .bind(episode_id as i64)
+        .bind(podcast_id as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn delete_podcast_episode(
+        &self,
+        podcast_id: u64,
+        episode_id: u64,
+    ) -> Result<bool, RustCastError> {
+        let res = sqlx::query("DELETE FROM podcast_episodes WHERE id = $1 AND podcast_id = $2")
+            .bind(episode_id as i64)
+            .bind(podcast_id as i64)
             .execute(&self.pool)
             .await
             .map_err(map_db_err)?;

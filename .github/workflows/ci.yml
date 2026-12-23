@@ -11,7 +11,7 @@ env:
 
 jobs:
   check:
-    name: Build & Test
+    name: Build, Test & Clippy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,3 +25,31 @@ jobs:
         run: cargo test --workspace
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  postgres-migrations:
+    name: PostgreSQL Migrations & DB Integration Test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: rustcast
+          POSTGRES_PASSWORD: rustcast
+          POSTGRES_DB: rustcast
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+      - name: Verify all PostgreSQL migrations & CRUD roundtrip
+        env:
+          DATABASE_URL: postgres://rustcast:rustcast@127.0.0.1:5432/rustcast
+        run: cargo test -p rustcast-db -- --ignored

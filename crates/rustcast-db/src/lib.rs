@@ -2086,4 +2086,24 @@ mod tests {
         assert_eq!(sanitize_shortcode("lo-fi_beats"), "lo-fi_beats");
         assert_eq!(sanitize_shortcode("   "), "station");
     }
+
+    #[tokio::test]
+    #[ignore = "requires live PostgreSQL DATABASE_URL (executed in CI postgres-migrations job)"]
+    async fn applies_all_migrations_and_roundtrips_core_entities() {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+        let db = Database::connect_and_migrate(&url).await.unwrap();
+        let stations = db
+            .ensure_default_station(&StationConfig::default_station())
+            .await
+            .unwrap();
+        assert!(!stations.is_empty());
+        let st = &stations[0];
+
+        db.record_song_reaction(st.id, "Test Artist - Test Song", 1, "127.0.0.1")
+            .await
+            .unwrap();
+        let report = db.song_reaction_report(st.id, 10).await.unwrap();
+        assert!(!report.is_empty());
+        assert_eq!(report[0].likes, 1);
+    }
 }

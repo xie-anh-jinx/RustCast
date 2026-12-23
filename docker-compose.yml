@@ -40,7 +40,26 @@ services:
       - rustcast_media:/app/media
       - rustcast_data:/app/data
 
+  caddy:
+    image: caddy:2-alpine
+    container_name: rustcast-caddy
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on:
+      - rustcast
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - rustcast_caddy_data:/data
+      - rustcast_caddy_config:/config
+
 volumes:
   rustcast_pgdata:
   rustcast_media:
   rustcast_data:
+  rustcast_caddy_data:
+  rustcast_caddy_config:

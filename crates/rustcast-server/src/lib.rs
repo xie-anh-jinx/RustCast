@@ -1050,7 +1050,34 @@ async fn start_liquidsoap(
 ) -> Result<(StatusCode, Json<ActionResponse>), StatusCode> {
     let engine = state.engine(&shortcode).ok_or(StatusCode::NOT_FOUND)?;
     let engine_name = engine.name();
-    match engine.start().await {
+
+    // Render full PostgreSQL-backed script (playlists, mounts, relays, DSP, custom .liq) when starting Liquidsoap
+    let rendered_script = if engine_name == "liquidsoap" {
+        if let (Some(db), Some(mount)) = (&state.db, state.hub.by_shortcode(&shortcode)) {
+            let station = db
+                .get_station_by_shortcode(&shortcode)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| mount.station.clone());
+            let playlists = db.list_playlists(station.id).await.unwrap_or_default();
+            let mounts = db.list_mounts(station.id).await.unwrap_or_default();
+            let relays = db.list_relays(station.id).await.unwrap_or_default();
+            Some(rustcast_autodj::render_advanced_liquidsoap_script(
+                &station,
+                &playlists,
+                &mounts,
+                &relays,
+                &state.liq_cfg,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    match engine.start_with_script(rendered_script).await {
         Ok(status) => Ok((
             StatusCode::OK,
             Json(ActionResponse {

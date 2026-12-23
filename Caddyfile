@@ -1,0 +1,7 @@
+# Automatic HTTPS reverse proxy for RustCast (supports ICY streams, SSE, HLS, & Web DJ WebSockets)
+# Usage: DOMAIN=radio.example.com docker compose --profile https up -d
+{$DOMAIN:localhost} {
+    reverse_proxy rustcast:8000 {
+        flush_interval -1
+    }
+}

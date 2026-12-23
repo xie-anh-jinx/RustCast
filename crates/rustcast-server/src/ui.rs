@@ -114,7 +114,8 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     <button class="nav-btn" onclick="showTab('playlists', this)">Playlists &amp; Scheduler</button>
     <button class="nav-btn" onclick="showTab('mounts', this)">Mounts &amp; Relays</button>
     <button class="nav-btn" onclick="showTab('djs', this)">Streamers / Live DJs</button>
-    <button class="nav-btn" onclick="showTab('podcasts', this)">Podcasts &amp; RSS</button>
+    <button class="nav-btn" onclick="showTab('dsp', this)">Audio DSP &amp; Custom .liq</button>
+    <button class="nav-btn" onclick="showTab('podcasts', this)">Podcasts &amp; Recordings</button>
     <button class="nav-btn" onclick="showTab('webhooks', this)">Webhooks</button>
     <button class="nav-btn" onclick="showTab('analytics', this)">Analytics &amp; Reports</button>
 
@@ -270,6 +271,26 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       </div>
     </section>
 
+    <!-- TAB: DSP & CUSTOM LIQUIDSOAP -->
+    <section id="tab-dsp" class="tab">
+      <div class="card">
+        <h2>Audio DSP, Recording &amp; Custom Liquidsoap</h2>
+        <div class="row" style="margin-bottom:0.8rem">
+          <label><input type="checkbox" id="dsp-rg" checked /> ReplayGain Normalization</label>
+          <label><input type="checkbox" id="dsp-mm" /> Broadcast Limiter (master_me)</label>
+          <label><input type="checkbox" id="dsp-rec" /> Auto-Record Live DJ</label>
+          <label><input type="checkbox" id="dsp-od" checked /> Enable On-Demand</label>
+        </div>
+        <div class="muted" style="margin-bottom:0.3rem">Custom Liquidsoap (Top):</div>
+        <textarea id="dsp-top" rows="4" style="width:100%;background:#020617;color:#e2e8f0;border:1px solid var(--border);border-radius:8px;padding:0.6rem;font-family:monospace"></textarea>
+        <div class="muted" style="margin:0.6rem 0 0.3rem">Custom Liquidsoap (Bottom):</div>
+        <textarea id="dsp-bot" rows="4" style="width:100%;background:#020617;color:#e2e8f0;border:1px solid var(--border);border-radius:8px;padding:0.6rem;font-family:monospace"></textarea>
+        <div class="row" style="margin-top:0.75rem">
+          <button class="primary" onclick="saveDspSettings()">Save DSP &amp; Custom .liq</button>
+        </div>
+      </div>
+    </section>
+
     <!-- TAB: PODCASTS -->
     <section id="tab-podcasts" class="tab">
       <div class="card">
@@ -283,6 +304,14 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <table>
           <thead><tr><th>Title</th><th>Author</th><th>RSS Feed</th></tr></thead>
           <tbody id="pod-rows"><tr><td colspan="3" class="muted">No podcasts yet.</td></tr></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>Live Broadcast Recordings Archive</h2>
+        <table>
+          <thead><tr><th>Title</th><th>DJ</th><th>Download</th></tr></thead>
+          <tbody id="rec-rows"><tr><td colspan="3" class="muted">No live recordings archived yet.</td></tr></tbody>
         </table>
       </div>
     </section>
@@ -324,6 +353,14 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <tbody id="top-songs-rows"><tr><td colspan="3" class="muted">No playback stats yet.</td></tr></tbody>
         </table>
       </div>
+
+      <div class="card">
+        <h2>Best &amp; Worst Performing Songs (Listener Reactions)</h2>
+        <table>
+          <thead><tr><th>Track</th><th>&#128077; Likes</th><th>&#128078; Dislikes</th><th>Score</th></tr></thead>
+          <tbody id="react-rows"><tr><td colspan="4" class="muted">No listener reactions yet.</td></tr></tbody>
+        </table>
+      </div>
     </section>
 
     <!-- TAB: SYSTEM ADMIN -->
@@ -344,7 +381,9 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <div class="row">
           <input type="text" id="key-name" placeholder="Key Label (e.g. CI Bot)" />
           <button class="primary" onclick="createApiKey()">Generate API Key</button>
-          <button onclick="downloadBackup()">Download System Backup (.json)</button>
+          <button onclick="downloadBackup()">Download Backup (.json)</button>
+          <input type="file" id="restore-file" accept=".json" style="max-width:200px" />
+          <button onclick="restoreBackup()">Restore Backup</button>
         </div>
         <pre id="new-key-box" style="display:none;margin-top:0.75rem"></pre>
         <table>
@@ -469,7 +508,30 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       if (sse) sse.close();
       sse = new EventSource(`/api/nowplaying/sse?station=${encodeURIComponent(sc)}`);
       sse.onmessage = (ev) => { try { renderNowPlaying(JSON.parse(ev.data)); } catch (_) {} };
-      loadMedia(); loadPlaylists(); loadMounts(); loadRelays(); loadDjs(); loadPodcasts(); loadWebhooks();
+      loadMedia(); loadPlaylists(); loadMounts(); loadRelays(); loadDjs(); loadPodcasts(); loadRecordings(); loadWebhooks();
+    }
+
+    async function saveDspSettings() {
+      const payload = {
+        enable_replaygain: document.getElementById('dsp-rg').checked,
+        enable_master_me: document.getElementById('dsp-mm').checked,
+        enable_live_recording: document.getElementById('dsp-rec').checked,
+        enable_on_demand: document.getElementById('dsp-od').checked,
+        custom_liquidsoap_top: document.getElementById('dsp-top').value,
+        custom_liquidsoap_bottom: document.getElementById('dsp-bot').value,
+      };
+      const res = await fetch(`/api/stations/${currentShortcode}/settings/dsp`, {
+        method: 'PUT', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      toast(res.ok ? 'Saved DSP & Custom Liquidsoap settings' : (data.error || 'Failed to save DSP'));
+    }
+
+    async function loadRecordings() {
+      const list = await (await fetch(`/api/stations/${currentShortcode}/recordings`)).json();
+      document.getElementById('rec-rows').innerHTML = list.length
+        ? list.map((r) => `<tr><td>${r.title}</td><td>${r.dj_username}</td><td><a style="color:var(--accent)" href="/public/${currentShortcode}/recordings/${r.id}/download">Download</a></td></tr>`).join('')
+        : '<tr><td colspan="3" class="muted">No live recordings archived yet.</td></tr>';
     }
 
     async function loadMedia() {
@@ -629,6 +691,10 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       document.getElementById('top-songs-rows').innerHTML = top.length
         ? top.map((t) => `<tr><td>${t.stream_title}</td><td>${t.play_count}</td><td>${Number(t.avg_listeners).toFixed(1)}</td></tr>`).join('')
         : '<tr><td colspan="3" class="muted">No playback stats yet.</td></tr>';
+      const reacts = await (await fetch(`/api/stations/${currentShortcode}/analytics/reactions`)).json();
+      document.getElementById('react-rows').innerHTML = reacts.length
+        ? reacts.map((r) => `<tr><td>${r.stream_title}</td><td>${r.likes}</td><td>${r.dislikes}</td><td><strong>${r.score}</strong></td></tr>`).join('')
+        : '<tr><td colspan="4" class="muted">No listener reactions yet.</td></tr>';
     }
 
     async function loadApiKeys() {
@@ -659,6 +725,17 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a'); a.href = url; a.download = 'rustcast-backup.json'; a.click();
+    }
+    async function restoreBackup() {
+      const input = document.getElementById('restore-file');
+      if (!input.files.length) return toast('Select a rustcast-backup.json file first.');
+      const text = await input.files[0].text();
+      const res = await fetch('/api/system/restore', {
+        method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: text,
+      });
+      const data = await res.json();
+      toast(res.ok ? `Restored ${data.stations_restored} station(s), ${data.playlists_restored} playlist(s).` : (data.error || 'Restore failed'));
+      if (res.ok) loadStations();
     }
     async function loadAuditLogs() {
       const list = await (await fetch('/api/system/audit-logs?limit=25')).json();

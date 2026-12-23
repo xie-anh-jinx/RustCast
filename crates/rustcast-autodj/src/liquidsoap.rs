@@ -593,8 +593,8 @@ impl LiquidsoapEngine {
             .join("radio.liq")
     }
 
-    /// Writes the generated `radio.liq` script to disk and ensures media dir exists.
-    pub async fn write_script(&self) -> Result<PathBuf, RustCastError> {
+    /// Writes the generated (or custom pre-rendered) `radio.liq` script to disk.
+    pub async fn write_script(&self, custom_script: Option<&str>) -> Result<PathBuf, RustCastError> {
         let path = self.script_path();
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -606,7 +606,10 @@ impl LiquidsoapEngine {
             }
         }
         tokio::fs::create_dir_all(Path::new(&self.station.media_dir)).await?;
-        let script = self.render_config();
+        let script = match custom_script {
+            Some(s) => s.to_string(),
+            None => self.render_config(),
+        };
         tokio::fs::write(&path, script).await?;
         Ok(path)
     }
@@ -652,6 +655,13 @@ impl AudioEngine for LiquidsoapEngine {
     }
 
     async fn start(&self) -> Result<EngineStatus, RustCastError> {
+        self.start_with_script(None).await
+    }
+
+    async fn start_with_script(
+        &self,
+        custom_script: Option<String>,
+    ) -> Result<EngineStatus, RustCastError> {
         let mut guard = self.child.lock().await;
         if let Some(child) = guard.as_mut() {
             if let Ok(None) = child.try_wait() {
@@ -661,7 +671,7 @@ impl AudioEngine for LiquidsoapEngine {
             }
         }
 
-        let script_path = self.write_script().await?;
+        let script_path = self.write_script(custom_script.as_deref()).await?;
         info!(
             station = %self.station.shortcode,
             script = %script_path.display(),

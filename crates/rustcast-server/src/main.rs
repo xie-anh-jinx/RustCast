@@ -121,7 +121,7 @@ async fn main() {
         }
     }
 
-    let app = rustcast_server::build_router(state);
+    let app = rustcast_server::build_router(state.clone());
     let listener = TcpListener::bind(bind_addr)
         .await
         .expect("failed to bind TCP listener");
@@ -134,6 +134,34 @@ async fn main() {
     );
 
     axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("RustCast server exited unexpectedly");
+
+    info!("shutting down all audio engines...");
+    state.stop_all_engines().await;
+    info!("RustCast shutdown complete");
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }

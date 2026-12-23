@@ -126,6 +126,20 @@ impl AppState {
             .get(shortcode)
             .cloned()
     }
+
+    /// Gracefully stops all active audio engines (Liquidsoap child processes & Native tasks).
+    pub async fn stop_all_engines(&self) {
+        let all: Vec<Arc<dyn AudioEngine>> = self
+            .engines
+            .read()
+            .expect("engines lock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        for eng in all {
+            let _ = eng.stop().await;
+        }
+    }
 }
 
 fn build_engine(

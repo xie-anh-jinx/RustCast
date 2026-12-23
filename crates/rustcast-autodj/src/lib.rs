@@ -23,6 +23,10 @@ pub trait AudioEngine: Send + Sync {
     fn name(&self) -> &'static str;
     async fn status(&self) -> EngineStatus;
     async fn start(&self) -> Result<EngineStatus, RustCastError>;
+    /// Starts the engine using an optional pre-rendered configuration script (e.g. from PostgreSQL).
+    async fn start_with_script(&self, _script: Option<String>) -> Result<EngineStatus, RustCastError> {
+        self.start().await
+    }
     async fn stop(&self) -> Result<(), RustCastError>;
     async fn skip(&self) -> Result<(), RustCastError>;
     /// Pushes a listener-requested audio file path to the engine's priority request queue.

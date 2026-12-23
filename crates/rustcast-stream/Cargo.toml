@@ -1,0 +1,8 @@
+[package]
+name = "rustcast-stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustcast-core = { path = "../rustcast-core" }

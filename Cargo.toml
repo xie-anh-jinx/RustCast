@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rustcast-core",
+    "crates/rustcast-autodj",
+    "crates/rustcast-stream",
+    "crates/rustcast-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Lightweight, self-hosted web radio management & streaming suite written in Rust (inspired by AzuraCast)"

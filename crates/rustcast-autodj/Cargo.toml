@@ -1,0 +1,8 @@
+[package]
+name = "rustcast-autodj"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustcast-core = { path = "../rustcast-core" }

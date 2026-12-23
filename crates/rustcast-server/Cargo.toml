@@ -1,0 +1,10 @@
+[package]
+name = "rustcast-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustcast-core = { path = "../rustcast-core" }
+rustcast-autodj = { path = "../rustcast-autodj" }
+rustcast-stream = { path = "../rustcast-stream" }

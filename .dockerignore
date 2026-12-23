@@ -1,0 +1,7 @@
+target/
+.git/
+media/
+data/
+logs/
+*.db
+.env

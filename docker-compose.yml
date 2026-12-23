@@ -17,5 +17,29 @@ services:
       timeout: 5s
       retries: 5
 
+  rustcast:
+    build: .
+    container_name: rustcast-server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://rustcast:rustcast@postgres:5432/rustcast
+      RUSTCAST_BIND: 0.0.0.0:8000
+      RUSTCAST_JWT_SECRET: change-me-in-production-rustcast-jwt-secret
+      RUSTCAST_REQUIRE_AUTH: "false"
+      RUSTCAST_AUDIO_ENGINE: liquidsoap
+      RUSTCAST_AUTO_START: "false"
+      RUST_LOG: info
+    ports:
+      - "8000:8000"
+      - "8005:8005"
+    volumes:
+      - rustcast_media:/app/media
+      - rustcast_data:/app/data
+
 volumes:
   rustcast_pgdata:
+  rustcast_media:
+  rustcast_data:

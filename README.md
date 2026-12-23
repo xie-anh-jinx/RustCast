@@ -22,19 +22,23 @@ RustCast/
     └── rustcast-server/       # Axum REST API, Media scanner/upload (`lofty`), SSE, Web UI, & ICY mount
 ```
 
-## Menjalankan RustCast (Phase 2 — PostgreSQL)
+## Menjalankan RustCast (Docker Compose Full Stack)
 
-### 1. Jalankan PostgreSQL
 ```bash
-docker compose up -d postgres
+# Jalankan PostgreSQL 16 + RustCast (dengan Liquidsoap terpasang di container)
+docker compose up -d --build
 ```
-Atau gunakan instance PostgreSQL Anda sendiri lalu set `DATABASE_URL`.
 
-### 2. Jalankan Test & Server
+Atau jalankan secara lokal:
+
 ```bash
-cargo test
+# 1. Jalankan PostgreSQL saja
+docker compose up -d postgres
 
+# 2. Jalankan test & server lokal
+cargo test
 export DATABASE_URL="postgres://rustcast:rustcast@127.0.0.1:5432/rustcast"
+export RUSTCAST_REQUIRE_AUTH=true
 cargo run -p rustcast-server
 ```
 Saat pertama kali berjalan dengan `DATABASE_URL`, RustCast otomatis menjalankan migrasi PostgreSQL (`stations`, `tracks`, `playlists`, `playlist_tracks`, `song_history`) dan membuat stasiun default bila database masih kosong.

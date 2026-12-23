@@ -7,8 +7,9 @@ pub mod ui;
 pub mod webhooks;
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -33,25 +34,10 @@ use tracing::{info, warn};
 
 /// Builds the full RustCast Axum router.
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
-        .route("/", get(index_handler))
-        .route("/health", get(health_handler))
-        // Authentication (Argon2 + JWT)
-        .route("/api/auth/setup", post(auth_setup))
-        .route("/api/auth/login", post(auth_login))
-        .route("/api/auth/me", get(auth_me))
-        // NowPlaying + Real-time SSE (replaces Centrifugo)
-        .route("/api/nowplaying", get(nowplaying_all))
-        .route("/api/nowplaying/sse", get(nowplaying_sse))
-        .route("/api/nowplaying/:shortcode", get(nowplaying_single))
-        // Multi-station CRUD
-        .route("/api/stations", get(list_stations).post(create_station))
+    let protected_admin = Router::new()
+        .route("/api/stations", post(create_station))
         .route("/api/stations/:shortcode", delete(delete_station))
         // Audio engine controls (unified + Liquidsoap aliases)
-        .route(
-            "/api/stations/:shortcode/engine/config",
-            get(get_liquidsoap_script),
-        )
         .route(
             "/api/stations/:shortcode/engine/start",
             post(start_liquidsoap),
@@ -69,10 +55,6 @@ pub fn build_router(state: AppState) -> Router {
             post(switch_audio_engine),
         )
         .route(
-            "/api/stations/:shortcode/liquidsoap/script",
-            get(get_liquidsoap_script),
-        )
-        .route(
             "/api/stations/:shortcode/liquidsoap/start",
             post(start_liquidsoap),
         )
@@ -84,8 +66,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/stations/:shortcode/liquidsoap/skip",
             post(skip_liquidsoap),
         )
-        // Media library (PostgreSQL + lofty metadata scanner + multipart upload)
-        .route("/api/stations/:shortcode/media", get(list_media))
+        // Media mutations
         .route(
             "/api/stations/:shortcode/media/upload",
             post(upload_media).layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
@@ -95,46 +76,83 @@ pub fn build_router(state: AppState) -> Router {
             "/api/stations/:shortcode/media/:track_id",
             delete(delete_media),
         )
-        // Playlists + M3U export for Liquidsoap
-        .route(
-            "/api/stations/:shortcode/playlists",
-            get(list_playlists).post(create_playlist),
-        )
+        // Playlist mutations + M3U export
+        .route("/api/stations/:shortcode/playlists", post(create_playlist))
         .route(
             "/api/stations/:shortcode/playlists/:playlist_id/tracks",
-            get(list_playlist_tracks).post(add_playlist_track),
+            post(add_playlist_track),
         )
         .route(
             "/api/stations/:shortcode/playlists/:playlist_id/export",
             post(export_playlist_m3u),
         )
-        // Live DJ Harbor accounts (PostgreSQL)
-        .route(
-            "/api/stations/:shortcode/djs",
-            get(list_djs).post(create_dj),
-        )
+        // Live DJ Harbor accounts mutations
+        .route("/api/stations/:shortcode/djs", post(create_dj))
         .route("/api/stations/:shortcode/djs/:dj_id", delete(delete_dj))
-        // Outbound webhooks (Discord, Slack, Generic)
-        .route(
-            "/api/stations/:shortcode/webhooks",
-            get(list_webhooks).post(create_webhook),
-        )
+        // Outbound webhooks mutations
+        .route("/api/stations/:shortcode/webhooks", post(create_webhook))
         .route(
             "/api/stations/:shortcode/webhooks/:webhook_id",
             delete(delete_webhook),
         )
-        // Song history
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_admin_auth,
+        ));
+
+    Router::new()
+        .route("/", get(index_handler))
+        .route("/health", get(health_handler))
+        // Authentication (Argon2 + JWT)
+        .route("/api/auth/setup", post(auth_setup))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/me", get(auth_me))
+        // Public read-only APIs + Real-time SSE (replaces Centrifugo)
+        .route("/api/nowplaying", get(nowplaying_all))
+        .route("/api/nowplaying/sse", get(nowplaying_sse))
+        .route("/api/nowplaying/:shortcode", get(nowplaying_single))
+        .route("/api/stations", get(list_stations))
+        .route(
+            "/api/stations/:shortcode/engine/config",
+            get(get_liquidsoap_script),
+        )
+        .route(
+            "/api/stations/:shortcode/liquidsoap/script",
+            get(get_liquidsoap_script),
+        )
+        .route("/api/stations/:shortcode/media", get(list_media))
+        .route("/api/stations/:shortcode/playlists", get(list_playlists))
+        .route(
+            "/api/stations/:shortcode/playlists/:playlist_id/tracks",
+            get(list_playlist_tracks),
+        )
+        .route("/api/stations/:shortcode/djs", get(list_djs))
+        .route("/api/stations/:shortcode/webhooks", get(list_webhooks))
         .route("/api/stations/:shortcode/history", get(station_history))
         // Internal Liquidsoap callbacks & Icecast2 compatibility
         .route("/api/internal/metadata", post(internal_metadata_webhook))
         .route("/api/internal/dj-auth", post(internal_dj_auth))
         .route("/api/internal/live", post(internal_live_event))
         .route("/admin/metadata", get(icecast_admin_metadata))
+        // Protected admin mutations
+        .merge(protected_admin)
         // Icecast-compatible listener (GET) and Liquidsoap/DJ source ingest (PUT)
         .route("/:mount", get(stream_listener).put(stream_ingest))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Middleware enforcing JWT Bearer authentication on admin mutating endpoints when enabled.
+async fn require_admin_auth(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if state.require_auth {
+        auth::extract_bearer_claims(req.headers(), &state.jwt_secret)?;
+    }
+    Ok(next.run(req).await)
 }
 
 async fn index_handler() -> Html<&'static str> {
@@ -1446,6 +1464,7 @@ mod tests {
             LiquidsoapConfig::default(),
             state::EngineKind::Liquidsoap,
             "test-jwt-secret".into(),
+            false,
         );
         let app = build_router(state.clone());
 
@@ -1498,5 +1517,61 @@ mod tests {
         tcp3.read_to_string(&mut resp3).await.unwrap();
         assert!(resp3.contains("200 OK"));
         assert_eq!(state.engine("rustcast").unwrap().name(), "native_passthrough");
+    }
+
+    #[tokio::test]
+    async fn require_auth_middleware_blocks_unauthenticated_and_allows_valid_jwt() {
+        let station = StationConfig::default_station();
+        let secret = "strict-test-secret".to_string();
+        let state = AppState::new(
+            None,
+            vec![station],
+            LiquidsoapConfig::default(),
+            state::EngineKind::Liquidsoap,
+            secret.clone(),
+            true,
+        );
+        let app = build_router(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let body = r#"{"name":"Protected FM","shortcode":"protected"}"#;
+
+        // 1. Without Authorization header -> 401 Unauthorized
+        let req_unauth = format!(
+            "POST /api/stations HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut tcp1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp1.write_all(req_unauth.as_bytes()).await.unwrap();
+        let mut resp1 = String::new();
+        tcp1.read_to_string(&mut resp1).await.unwrap();
+        assert!(resp1.contains("401 Unauthorized"));
+
+        // 2. With valid Bearer JWT -> 201 Created
+        let admin = User {
+            id: 1,
+            username: "admin".into(),
+            email: "admin@rustcast.local".into(),
+            role: UserRole::Admin,
+            created_at: chrono::Utc::now(),
+        };
+        let token = auth::issue_jwt(&admin, &secret, 1).unwrap();
+        let req_auth = format!(
+            "POST /api/stations HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            token,
+            body.len(),
+            body
+        );
+        let mut tcp2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp2.write_all(req_auth.as_bytes()).await.unwrap();
+        let mut resp2 = String::new();
+        tcp2.read_to_string(&mut resp2).await.unwrap();
+        assert!(resp2.contains("201 Created"));
     }
 }

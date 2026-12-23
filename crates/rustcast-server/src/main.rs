@@ -67,11 +67,22 @@ async fn main() {
         .map(|v| EngineKind::from_str_lossy(&v))
         .unwrap_or(EngineKind::Liquidsoap);
 
+    let require_auth = env::var("RUSTCAST_REQUIRE_AUTH")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
     let auto_start = env::var("RUSTCAST_AUTO_START")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let state = AppState::new(db, stations.clone(), liq_cfg, default_engine, jwt_secret);
+    let state = AppState::new(
+        db,
+        stations.clone(),
+        liq_cfg,
+        default_engine,
+        jwt_secret,
+        require_auth,
+    );
 
     if auto_start {
         for station in &stations {

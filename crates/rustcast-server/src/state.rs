@@ -34,6 +34,7 @@ pub struct AppState {
     pub liq_cfg: LiquidsoapConfig,
     pub default_engine: EngineKind,
     pub jwt_secret: String,
+    pub require_auth: bool,
     pub http_client: reqwest::Client,
 }
 
@@ -44,6 +45,7 @@ impl AppState {
         liq_cfg: LiquidsoapConfig,
         default_engine: EngineKind,
         jwt_secret: String,
+        require_auth: bool,
     ) -> Self {
         let hub = MountHub::new(stations);
         let mut engines: HashMap<String, Arc<dyn AudioEngine>> = HashMap::new();
@@ -64,6 +66,7 @@ impl AppState {
             liq_cfg,
             default_engine,
             jwt_secret,
+            require_auth,
             http_client,
         }
     }

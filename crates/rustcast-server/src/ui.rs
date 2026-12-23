@@ -1,4 +1,4 @@
-//! Embedded lightweight HTML5 Web Player, Multi-Station Manager, and Media Library UI.
+//! Embedded lightweight HTML5 Web Player, Multi-Station Manager, Media Library, DJs, and Webhooks UI.
 
 pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
@@ -44,7 +44,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     .muted { color: var(--muted); font-size: 0.88rem; }
     .now-playing { font-size: 1.25rem; font-weight: 700; margin: 0.5rem 0; }
     audio { width: 100%; margin: 0.75rem 0; }
-    select, input[type="text"], input[type="number"] {
+    select, input[type="text"], input[type="password"], input[type="number"] {
       background: #0f172a; color: var(--text); border: 1px solid var(--border);
       padding: 0.45rem 0.7rem; border-radius: 8px; font-size: 0.9rem;
     }
@@ -76,6 +76,18 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <select id="station-select" onchange="selectStation(this.value)"></select>
       </div>
     </header>
+
+    <div class="card">
+      <div class="row between">
+        <strong id="auth-status" class="muted">Not logged in (optional unless RUSTCAST_REQUIRE_AUTH=true)</strong>
+        <div class="row">
+          <input type="text" id="login-user" placeholder="Admin username" style="width:140px" />
+          <input type="password" id="login-pass" placeholder="Password" style="width:140px" />
+          <button onclick="loginAdmin()">Login</button>
+          <button onclick="logoutAdmin()">Logout</button>
+        </div>
+      </div>
+    </div>
 
     <div class="card">
       <div class="row between">
@@ -129,7 +141,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       <h2>Live DJ Accounts (Liquidsoap Harbor)</h2>
       <div class="row">
         <input type="text" id="dj-user" placeholder="DJ Username" />
-        <input type="text" id="dj-pass" placeholder="Password (min 6 chars)" />
+        <input type="password" id="dj-pass" placeholder="Password (min 6 chars)" />
         <input type="text" id="dj-name" placeholder="Display Name" />
         <button class="primary" onclick="createDj()">Add DJ</button>
       </div>
@@ -173,6 +185,43 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     let sse = null;
 
     function toast(msg) { document.getElementById('toast').textContent = msg; }
+
+    function authHeaders(extra = {}) {
+      const token = localStorage.getItem('rustcast_jwt');
+      return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
+    }
+
+    function refreshAuthLabel() {
+      const token = localStorage.getItem('rustcast_jwt');
+      document.getElementById('auth-status').textContent = token
+        ? 'Authenticated (JWT Bearer active)'
+        : 'Not logged in (optional unless RUSTCAST_REQUIRE_AUTH=true)';
+    }
+
+    async function loginAdmin() {
+      const username = document.getElementById('login-user').value.trim();
+      const password = document.getElementById('login-pass').value;
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json();
+      if (res.ok && data.token) {
+        localStorage.setItem('rustcast_jwt', data.token);
+        document.getElementById('login-pass').value = '';
+        refreshAuthLabel();
+        toast(`Logged in as ${data.user.username}`);
+      } else {
+        toast(data.error || 'Login failed');
+      }
+    }
+
+    function logoutAdmin() {
+      localStorage.removeItem('rustcast_jwt');
+      refreshAuthLabel();
+      toast('Logged out');
+    }
 
     function formatDur(secs) {
       if (!secs) return '-';
@@ -234,73 +283,6 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       loadWebhooks();
     }
 
-    async function loadDjs() {
-      const res = await fetch(`/api/stations/${currentShortcode}/djs`);
-      const list = await res.json();
-      const tbody = document.getElementById('dj-rows');
-      if (!list.length) {
-        tbody.innerHTML = '<tr><td colspan="3" class="muted">No DJ accounts configured.</td></tr>';
-        return;
-      }
-      tbody.innerHTML = list.map((d) =>
-        `<tr><td>${d.username}</td><td>${d.display_name}</td><td>${d.is_active ? 'Active' : 'Disabled'}</td></tr>`
-      ).join('');
-    }
-
-    async function createDj() {
-      const username = document.getElementById('dj-user').value.trim();
-      const password = document.getElementById('dj-pass').value;
-      const display_name = document.getElementById('dj-name').value.trim();
-      const res = await fetch(`/api/stations/${currentShortcode}/djs`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password, display_name }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        toast(`Added DJ "${data.username}"`);
-        document.getElementById('dj-user').value = '';
-        document.getElementById('dj-pass').value = '';
-        document.getElementById('dj-name').value = '';
-        loadDjs();
-      } else {
-        toast(data.error || 'Failed to add DJ');
-      }
-    }
-
-    async function loadWebhooks() {
-      const res = await fetch(`/api/stations/${currentShortcode}/webhooks`);
-      const list = await res.json();
-      const tbody = document.getElementById('wh-rows');
-      if (!list.length) {
-        tbody.innerHTML = '<tr><td colspan="3" class="muted">No webhooks configured.</td></tr>';
-        return;
-      }
-      tbody.innerHTML = list.map((w) =>
-        `<tr><td>${w.name}</td><td>${w.kind}</td><td class="muted">${(w.events || []).join(', ')}</td></tr>`
-      ).join('');
-    }
-
-    async function createWebhook() {
-      const name = document.getElementById('wh-name').value.trim();
-      const kind = document.getElementById('wh-kind').value;
-      const url = document.getElementById('wh-url').value.trim();
-      const res = await fetch(`/api/stations/${currentShortcode}/webhooks`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, kind, url }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        toast(`Added webhook "${data.name}"`);
-        document.getElementById('wh-name').value = '';
-        document.getElementById('wh-url').value = '';
-        loadWebhooks();
-      } else {
-        toast(data.error || 'Failed to add webhook');
-      }
-    }
-
     async function loadMedia() {
       const res = await fetch(`/api/stations/${currentShortcode}/media`);
       const tracks = await res.json();
@@ -316,12 +298,27 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
     async function scanMedia() {
       toast('Scanning media directory...');
-      const res = await fetch(`/api/stations/${currentShortcode}/media/scan`, { method: 'POST' });
+      const res = await fetch(`/api/stations/${currentShortcode}/media/scan`, { method: 'POST', headers: authHeaders() });
       const data = await res.json();
       toast(`Scanned ${data.scanned ?? 0} audio files.`);
       loadMedia();
-      loadDjs();
-      loadWebhooks();
+    }
+
+    async function uploadMedia() {
+      const input = document.getElementById('media-file');
+      if (!input.files.length) { toast('Select at least one audio file first.'); return; }
+      const form = new FormData();
+      for (const file of input.files) form.append('file', file);
+      toast('Uploading audio...');
+      const res = await fetch(`/api/stations/${currentShortcode}/media/upload`, { method: 'POST', headers: authHeaders(), body: form });
+      const data = await res.json();
+      if (res.ok) {
+        toast(`Uploaded ${data.length} track(s).`);
+        input.value = '';
+        loadMedia();
+      } else {
+        toast(data.error || 'Upload failed');
+      }
     }
 
     async function loadDjs() {
@@ -343,7 +340,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const display_name = document.getElementById('dj-name').value.trim();
       const res = await fetch(`/api/stations/${currentShortcode}/djs`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ username, password, display_name }),
       });
       const data = await res.json();
@@ -377,7 +374,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const url = document.getElementById('wh-url').value.trim();
       const res = await fetch(`/api/stations/${currentShortcode}/webhooks`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ name, kind, url }),
       });
       const data = await res.json();
@@ -391,23 +388,6 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       }
     }
 
-    async function uploadMedia() {
-      const input = document.getElementById('media-file');
-      if (!input.files.length) { toast('Select at least one audio file first.'); return; }
-      const form = new FormData();
-      for (const file of input.files) form.append('file', file);
-      toast('Uploading audio...');
-      const res = await fetch(`/api/stations/${currentShortcode}/media/upload`, { method: 'POST', body: form });
-      const data = await res.json();
-      if (res.ok) {
-        toast(`Uploaded ${data.length} track(s).`);
-        input.value = '';
-        loadMedia();
-      } else {
-        toast(data.error || 'Upload failed');
-      }
-    }
-
     async function createStation() {
       const name = document.getElementById('new-name').value.trim();
       const shortcode = document.getElementById('new-shortcode').value.trim();
@@ -415,7 +395,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       if (!name || !shortcode) { toast('Name and shortcode are required.'); return; }
       const res = await fetch('/api/stations', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ name, shortcode, bitrate_kbps }),
       });
       const data = await res.json();
@@ -434,7 +414,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       toast(`Switching audio engine to ${engine}...`);
       const res = await fetch(`/api/stations/${currentShortcode}/engine/switch`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ engine }),
       });
       const data = await res.json();
@@ -444,7 +424,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
     async function controlEngine(action) {
       toast(`Running ${action}...`);
-      const res = await fetch(`/api/stations/${currentShortcode}/engine/${action}`, { method: 'POST' });
+      const res = await fetch(`/api/stations/${currentShortcode}/engine/${action}`, { method: 'POST', headers: authHeaders() });
       const data = await res.json();
       toast(data.message || JSON.stringify(data));
     }
@@ -457,6 +437,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       pre.style.display = 'block';
     }
 
+    refreshAuthLabel();
     loadHealth();
     loadStations();
   </script>

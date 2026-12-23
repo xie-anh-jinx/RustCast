@@ -199,6 +199,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/public/:shortcode/dj", get(webdj::webdj_page))
         .route("/ws/dj/:shortcode", get(webdj::webdj_ws))
         .route("/ws/relay", get(webdj::webdj_relay_ws))
+        .route("/stream-relay", get(webdj::webdj_relay_ws))
         .route(
             "/stream-relay/metadata",
             get(azura_compat::stream_relay_metadata),

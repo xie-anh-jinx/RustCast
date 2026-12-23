@@ -12,3 +12,19 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Lightweight, self-hosted web radio management & streaming suite written in Rust (inspired by AzuraCast)"
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = "0.7"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.5", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

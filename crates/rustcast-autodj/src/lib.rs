@@ -1,9 +1,29 @@
-//! AutoDJ playlist scheduler and playout queue for RustCast.
+//! Pluggable AutoDJ engine abstractions and Liquidsoap integration for RustCast.
 
-use rustcast_core::Track;
+pub mod liquidsoap;
+
+use async_trait::async_trait;
+use rustcast_core::{EngineStatus, RustCastError, Track};
 use std::collections::VecDeque;
 
-/// Simple FIFO AutoDJ queue placeholder.
+pub use liquidsoap::{render_liquidsoap_script, LiquidsoapConfig, LiquidsoapEngine};
+
+/// Pluggable audio engine backend trait.
+///
+/// Option 2 uses [`LiquidsoapEngine`] as the primary AutoDJ & DSP backend,
+/// while keeping this trait clean so a native Rust mixer/passthrough engine
+/// can be added later without changing the server or streaming layer.
+#[async_trait]
+pub trait AudioEngine: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn status(&self) -> EngineStatus;
+    async fn start(&self) -> Result<EngineStatus, RustCastError>;
+    async fn stop(&self) -> Result<(), RustCastError>;
+    async fn skip(&self) -> Result<(), RustCastError>;
+    fn render_config(&self) -> String;
+}
+
+/// Simple in-memory FIFO AutoDJ queue helper.
 #[derive(Debug, Default)]
 pub struct AutoDjQueue {
     tracks: VecDeque<Track>,

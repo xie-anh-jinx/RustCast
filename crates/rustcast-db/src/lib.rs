@@ -3,9 +3,9 @@
 use chrono::{DateTime, Utc};
 use rustcast_core::{
     AnalyticsSummary, ApiKey, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount,
-    ListenerSession, Playlist, PlaylistType, Podcast, PodcastEpisode, RelayProtocol, RemoteRelay,
-    RustCastError, SongHistoryEntry, SongRequestView, StationConfig, StationMount, TopSongReport,
-    Track, User, UserRole, Webhook, WebhookKind,
+    ListenerSession, LiveRecording, Playlist, PlaylistType, Podcast, PodcastEpisode, RelayProtocol,
+    RemoteRelay, RustCastError, SongHistoryEntry, SongRequestView, StationConfig,
+    StationDspSettings, StationMount, TopSongReport, Track, User, UserRole, Webhook, WebhookKind,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
@@ -31,6 +31,12 @@ struct StationRow {
     harbor_password: String,
     telnet_port: i32,
     crossfade_secs: f32,
+    enable_replaygain: bool,
+    enable_master_me: bool,
+    enable_live_recording: bool,
+    enable_on_demand: bool,
+    custom_liquidsoap_top: String,
+    custom_liquidsoap_bottom: String,
 }
 
 impl From<StationRow> for StationConfig {
@@ -49,6 +55,39 @@ impl From<StationRow> for StationConfig {
             harbor_password: r.harbor_password,
             telnet_port: r.telnet_port as u16,
             crossfade_secs: r.crossfade_secs,
+            enable_replaygain: r.enable_replaygain,
+            enable_master_me: r.enable_master_me,
+            enable_live_recording: r.enable_live_recording,
+            enable_on_demand: r.enable_on_demand,
+            custom_liquidsoap_top: r.custom_liquidsoap_top,
+            custom_liquidsoap_bottom: r.custom_liquidsoap_bottom,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct LiveRecordingRow {
+    id: i64,
+    station_id: i64,
+    dj_username: String,
+    title: String,
+    file_path: String,
+    file_size: i64,
+    duration_secs: i64,
+    recorded_at: DateTime<Utc>,
+}
+
+impl From<LiveRecordingRow> for LiveRecording {
+    fn from(r: LiveRecordingRow) -> Self {
+        Self {
+            id: r.id as u64,
+            station_id: r.station_id as u64,
+            dj_username: r.dj_username,
+            title: r.title,
+            file_path: r.file_path,
+            file_size: r.file_size.max(0) as u64,
+            duration_secs: r.duration_secs.max(0) as u64,
+            recorded_at: r.recorded_at,
         }
     }
 }
@@ -522,7 +561,9 @@ impl Database {
         let rows = sqlx::query_as::<_, StationRow>(
             r#"
             SELECT id, name, shortcode, description, mount_path, format, bitrate_kbps,
-                   media_dir, source_password, harbor_port, harbor_password, telnet_port, crossfade_secs
+                   media_dir, source_password, harbor_port, harbor_password, telnet_port, crossfade_secs,
+                   enable_replaygain, enable_master_me, enable_live_recording, enable_on_demand,
+                   custom_liquidsoap_top, custom_liquidsoap_bottom
             FROM stations
             ORDER BY id ASC
             "#,
@@ -541,7 +582,9 @@ impl Database {
         let row = sqlx::query_as::<_, StationRow>(
             r#"
             SELECT id, name, shortcode, description, mount_path, format, bitrate_kbps,
-                   media_dir, source_password, harbor_port, harbor_password, telnet_port, crossfade_secs
+                   media_dir, source_password, harbor_port, harbor_password, telnet_port, crossfade_secs,
+                   enable_replaygain, enable_master_me, enable_live_recording, enable_on_demand,
+                   custom_liquidsoap_top, custom_liquidsoap_bottom
             FROM stations
             WHERE shortcode = $1
             "#,
@@ -602,7 +645,9 @@ impl Database {
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             RETURNING id, name, shortcode, description, mount_path, format, bitrate_kbps,
-                      media_dir, source_password, harbor_port, harbor_password, telnet_port, crossfade_secs
+                      media_dir, source_password, harbor_port, harbor_password, telnet_port, crossfade_secs,
+                      enable_replaygain, enable_master_me, enable_live_recording, enable_on_demand,
+                      custom_liquidsoap_top, custom_liquidsoap_bottom
             "#,
         )
         .bind(&input.name)
@@ -1829,6 +1874,116 @@ impl Database {
             .await
             .map_err(map_db_err)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 10: Station DSP Settings & Live Broadcast Recordings
+    // -------------------------------------------------------------------------
+
+    pub async fn update_station_dsp_settings(
+        &self,
+        station_id: u64,
+        settings: &StationDspSettings,
+    ) -> Result<StationConfig, RustCastError> {
+        let row = sqlx::query_as::<_, StationRow>(
+            r#"
+            UPDATE stations
+            SET enable_replaygain = $2,
+                enable_master_me = $3,
+                enable_live_recording = $4,
+                enable_on_demand = $5,
+                custom_liquidsoap_top = $6,
+                custom_liquidsoap_bottom = $7
+            WHERE id = $1
+            RETURNING id, name, shortcode, description, mount_path, format, bitrate_kbps,
+                      media_dir, source_password, harbor_port, harbor_password, telnet_port, crossfade_secs,
+                      enable_replaygain, enable_master_me, enable_live_recording, enable_on_demand,
+                      custom_liquidsoap_top, custom_liquidsoap_bottom
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(settings.enable_replaygain)
+        .bind(settings.enable_master_me)
+        .bind(settings.enable_live_recording)
+        .bind(settings.enable_on_demand)
+        .bind(&settings.custom_liquidsoap_top)
+        .bind(&settings.custom_liquidsoap_bottom)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.into())
+    }
+
+    pub async fn create_live_recording(
+        &self,
+        station_id: u64,
+        dj_username: &str,
+        title: &str,
+        file_path: &str,
+        file_size: u64,
+        duration_secs: u64,
+    ) -> Result<LiveRecording, RustCastError> {
+        let row = sqlx::query_as::<_, LiveRecordingRow>(
+            r#"
+            INSERT INTO live_recordings (station_id, dj_username, title, file_path, file_size, duration_secs)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING id, station_id, dj_username, title, file_path, file_size, duration_secs, recorded_at
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(dj_username)
+        .bind(title)
+        .bind(file_path)
+        .bind(file_size as i64)
+        .bind(duration_secs as i64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.into())
+    }
+
+    pub async fn list_live_recordings(
+        &self,
+        station_id: u64,
+    ) -> Result<Vec<LiveRecording>, RustCastError> {
+        let rows = sqlx::query_as::<_, LiveRecordingRow>(
+            r#"
+            SELECT id, station_id, dj_username, title, file_path, file_size, duration_secs, recorded_at
+            FROM live_recordings
+            WHERE station_id = $1
+            ORDER BY recorded_at DESC
+            LIMIT 100
+            "#,
+        )
+        .bind(station_id as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn get_live_recording(
+        &self,
+        station_id: u64,
+        recording_id: u64,
+    ) -> Result<Option<LiveRecording>, RustCastError> {
+        let row = sqlx::query_as::<_, LiveRecordingRow>(
+            r#"
+            SELECT id, station_id, dj_username, title, file_path, file_size, duration_secs, recorded_at
+            FROM live_recordings
+            WHERE id = $1 AND station_id = $2
+            "#,
+        )
+        .bind(recording_id as i64)
+        .bind(station_id as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(Into::into))
     }
 }
 

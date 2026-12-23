@@ -291,6 +291,34 @@ autodj = mksafe(autodj)
         "# Crossfade disabled".to_string()
     };
 
+    // Audio DSP: ReplayGain + master_me broadcast limiter
+    let mut dsp_block = String::new();
+    if station.enable_replaygain {
+        dsp_block.push_str(
+            "enable_replaygain_metadata()\nradio = amplify(1., override=\"replaygain_track_gain\", radio)\n",
+        );
+    }
+    if station.enable_master_me {
+        dsp_block.push_str("radio = ladspa.master_me(radio)\n");
+    }
+
+    let custom_top = if station.custom_liquidsoap_top.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "# Custom Liquidsoap (Top)\n{}\n",
+            station.custom_liquidsoap_top.trim()
+        )
+    };
+    let custom_bottom = if station.custom_liquidsoap_bottom.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n# Custom Liquidsoap (Bottom)\n{}\n",
+            station.custom_liquidsoap_bottom.trim()
+        )
+    };
+
     // Extra multi-mount outputs (MP3 / AAC / OGG / Opus)
     let mut extra_outputs = String::new();
     for m in extra_mounts {
@@ -381,6 +409,26 @@ output.shoutcast(
         }
     }
 
+    // Live DJ Auto-Recording (Archive)
+    if station.enable_live_recording {
+        let rec_dir = cfg.data_dir.join(&station.shortcode).join("recordings");
+        extra_outputs.push_str(&format!(
+            r#"
+# Live DJ Broadcast Auto-Recording
+output.file(
+  %mp3(bitrate={br}),
+  id="record_{sc}",
+  fallible=true,
+  "{rec_dir}/%Y-%m-%d_%H-%M-%S.mp3",
+  live
+)
+"#,
+            br = station.bitrate_kbps,
+            sc = escape_liq(&station.shortcode),
+            rec_dir = escape_liq(&rec_dir.to_string_lossy()),
+        ));
+    }
+
     // Optional HLS adaptive output (served by RustCast at /hls/:shortcode/live.m3u8)
     if cfg.enable_hls {
         let hls_dir = cfg.data_dir.join(&station.shortcode).join("hls");
@@ -411,7 +459,7 @@ settings.server.telnet.bind_addr := "127.0.0.1"
 settings.server.telnet.port := {telnet_port}
 settings.log.stdout := true
 
-{playlist_section}
+{custom_top}{playlist_section}
 # 2. Live DJ authentication against RustCast PostgreSQL DJ accounts
 def authenticate_dj(login) =
   payload = json.stringify({{
@@ -464,7 +512,7 @@ radio = fallback(
 )
 
 {crossfade_block}
-
+{dsp_block}
 # 6. Push real-time metadata updates back to RustCast control plane
 def notify_rustcast(m) =
   artist = m["artist"] ?? ""
@@ -495,16 +543,18 @@ output.icecast(
   description="{description}",
   radio
 )
-{extra_outputs}"#,
+{extra_outputs}{custom_bottom}"#,
         name = escape_liq(&station.name),
         shortcode = escape_liq(&station.shortcode),
         telnet_port = station.telnet_port,
+        custom_top = custom_top,
         playlist_section = playlist_section,
         dj_auth_url = dj_auth_url,
         live_event_url = live_event_url,
         mount = escape_liq(&mount),
         harbor_port = station.harbor_port,
         crossfade_block = crossfade_block,
+        dsp_block = dsp_block,
         metadata_url = metadata_url,
         encoder = encoder,
         host = cfg.rustcast_host,
@@ -512,6 +562,7 @@ output.icecast(
         source_password = escape_liq(&station.source_password),
         description = escape_liq(&station.description),
         extra_outputs = extra_outputs,
+        custom_bottom = custom_bottom,
     )
 }
 
@@ -549,6 +600,9 @@ impl LiquidsoapEngine {
             tokio::fs::create_dir_all(parent).await?;
             if self.config.enable_hls {
                 tokio::fs::create_dir_all(parent.join("hls")).await?;
+            }
+            if self.station.enable_live_recording {
+                tokio::fs::create_dir_all(parent.join("recordings")).await?;
             }
         }
         tokio::fs::create_dir_all(Path::new(&self.station.media_dir)).await?;
@@ -811,5 +865,22 @@ mod tests {
         assert!(script.contains("host=\"relay.example.com\""));
         assert!(script.contains("output.file.hls("));
         assert!(script.contains("playlist=\"live.m3u8\""));
+    }
+
+    #[test]
+    fn renders_dsp_replaygain_master_me_recording_and_custom_snippets() {
+        let mut station = StationConfig::default_station();
+        station.enable_replaygain = true;
+        station.enable_master_me = true;
+        station.enable_live_recording = true;
+        station.custom_liquidsoap_top = "# custom top hook".into();
+        station.custom_liquidsoap_bottom = "# custom bottom hook".into();
+
+        let script = render_liquidsoap_script(&station, &LiquidsoapConfig::default());
+        assert!(script.contains("enable_replaygain_metadata()"));
+        assert!(script.contains("ladspa.master_me(radio)"));
+        assert!(script.contains("output.file("));
+        assert!(script.contains("# custom top hook"));
+        assert!(script.contains("# custom bottom hook"));
     }
 }

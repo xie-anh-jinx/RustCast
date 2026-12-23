@@ -20,9 +20,9 @@ use base64::Engine as _;
 use futures_util::StreamExt;
 use rustcast_core::{
     AnalyticsSummary, ApiKey, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount,
-    EngineStatus, ListenerSession, NowPlaying, Playlist, PlaylistType, Podcast, PodcastEpisode,
-    RelayProtocol, RemoteRelay, SongHistoryEntry, SongRequestView, StationConfig, StationMount,
-    TopSongReport, Track, User, UserRole, Webhook, WebhookKind,
+    EngineStatus, ListenerSession, LiveRecording, NowPlaying, Playlist, PlaylistType, Podcast,
+    PodcastEpisode, RelayProtocol, RemoteRelay, SongHistoryEntry, SongRequestView, StationConfig,
+    StationDspSettings, StationMount, TopSongReport, Track, User, UserRole, Webhook, WebhookKind,
 };
 use rustcast_stream::{IcyInterleaver, DEFAULT_ICY_METAINT};
 use serde::{Deserialize, Serialize};
@@ -120,6 +120,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/stations/:shortcode/podcasts/:podcast_id/episodes/:episode_id",
             delete(delete_podcast_episode),
         )
+        // Station DSP / Custom Liquidsoap settings (protected)
+        .route(
+            "/api/stations/:shortcode/settings/dsp",
+            axum::routing::put(update_station_dsp_settings),
+        )
         // System backup & API keys management (protected)
         .route("/api/system/backup", get(export_system_backup))
         .route("/api/auth/keys", get(list_api_keys).post(create_api_key))
@@ -150,6 +155,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/public/:shortcode/embed", get(public_embed_page))
         .route("/public/:shortcode/playlist.m3u", get(public_playlist_m3u))
         .route("/public/:shortcode/playlist.pls", get(public_playlist_pls))
+        .route("/public/:shortcode/schedule", get(public_schedule_page))
+        .route("/public/:shortcode/ondemand", get(public_ondemand_list))
+        .route(
+            "/public/:shortcode/ondemand/:track_id/play",
+            get(public_ondemand_play),
+        )
+        .route(
+            "/public/:shortcode/recordings/:recording_id/download",
+            get(public_recording_download),
+        )
         .route(
             "/public/:shortcode/podcasts/:podcast_id/rss",
             get(public_podcast_rss),
@@ -189,6 +204,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/stations/:shortcode/mounts", get(list_mounts))
         .route("/api/stations/:shortcode/relays", get(list_relays))
         .route("/api/stations/:shortcode/podcasts", get(list_podcasts))
+        .route("/api/stations/:shortcode/schedule", get(station_schedule_json))
+        .route("/api/stations/:shortcode/recordings", get(list_recordings))
         .route(
             "/api/stations/:shortcode/podcasts/:podcast_id/episodes",
             get(list_podcast_episodes),
@@ -939,6 +956,12 @@ async fn create_station(
                 .unwrap_or_else(|| format!("{shortcode}-dj-secret")),
             telnet_port: input.telnet_port.unwrap_or(1234 + count as u16),
             crossfade_secs: input.crossfade_secs.unwrap_or(2.0),
+            enable_replaygain: true,
+            enable_master_me: false,
+            enable_live_recording: false,
+            enable_on_demand: true,
+            custom_liquidsoap_top: String::new(),
+            custom_liquidsoap_bottom: String::new(),
         }
     };
 
@@ -2128,6 +2151,180 @@ async fn export_system_backup(
     ))
 }
 
+// -----------------------------------------------------------------------------
+// Phase 10: DSP / Custom Liquidsoap Settings, Live Recordings, On-Demand, & Schedule
+// -----------------------------------------------------------------------------
+
+async fn update_station_dsp_settings(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Json(settings): Json<StationDspSettings>,
+) -> Result<Json<StationConfig>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL DATABASE_URL is required"))?;
+
+    let updated = db
+        .update_station_dsp_settings(mount.station.id, &settings)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    record_audit(
+        &state,
+        "admin",
+        "station.dsp.update",
+        &shortcode,
+        &format!(
+            "replaygain={}, master_me={}, recording={}",
+            updated.enable_replaygain, updated.enable_master_me, updated.enable_live_recording
+        ),
+    )
+    .await;
+
+    Ok(Json(updated))
+}
+
+async fn public_schedule_page(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Html<String>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let playlists = if let Some(db) = &state.db {
+        db.list_playlists(mount.station.id).await.unwrap_or_default()
+    } else {
+        vec![]
+    };
+    Ok(Html(public_ui::render_public_schedule_page(
+        &mount.station,
+        &playlists,
+    )))
+}
+
+async fn station_schedule_json(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<Playlist>>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let playlists = if let Some(db) = &state.db {
+        db.list_playlists(mount.station.id).await.unwrap_or_default()
+    } else {
+        vec![]
+    };
+    Ok(Json(playlists))
+}
+
+async fn public_ondemand_list(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<Track>>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    if !mount.station.enable_on_demand {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "on-demand media is disabled for this station",
+        ));
+    }
+
+    list_media(State(state), Path(shortcode)).await
+}
+
+async fn public_ondemand_play(
+    State(state): State<AppState>,
+    Path((shortcode, track_id)): Path<(String, u64)>,
+) -> Result<Response, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if !mount.station.enable_on_demand {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let track_path = if let Some(db) = &state.db {
+        db.get_track(mount.station.id, track_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map(|t| t.file_path)
+    } else {
+        None
+    }
+    .ok_or(StatusCode::NOT_FOUND)?;
+
+    let bytes = tokio::fs::read(&track_path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "audio/mpeg")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+}
+
+async fn list_recordings(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<LiveRecording>>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("station '{shortcode}' not found")))?;
+
+    if let Some(db) = &state.db {
+        let list = db
+            .list_live_recordings(mount.station.id)
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(Json(list))
+    } else {
+        Ok(Json(vec![]))
+    }
+}
+
+async fn public_recording_download(
+    State(state): State<AppState>,
+    Path((shortcode, recording_id)): Path<(String, u64)>,
+) -> Result<Response, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let db = state.db.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let rec = db
+        .get_live_recording(mount.station.id, recording_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let bytes = tokio::fs::read(&rec.file_path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "audio/mpeg")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+}
+
 async fn list_playlist_tracks(
     State(state): State<AppState>,
     Path((_shortcode, playlist_id)): Path<(String, u64)>,
@@ -3016,6 +3213,9 @@ mod tests {
             ("/api/stations/rustcast/analytics/top-songs", "["),
             ("/api/system/audit-logs", "["),
             ("/api/system/backup", "\"exported_at\""),
+            ("/public/rustcast/schedule", "Weekly Schedule"),
+            ("/public/rustcast/ondemand", "["),
+            ("/api/stations/rustcast/recordings", "["),
         ] {
             let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
             let req = format!("GET {path} HTTP/1.1\r\nHost: localhost:8000\r\nConnection: close\r\n\r\n");

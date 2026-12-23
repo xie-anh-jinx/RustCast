@@ -76,6 +76,22 @@ pub struct StationConfig {
     pub harbor_password: String,
     pub telnet_port: u16,
     pub crossfade_secs: f32,
+    #[serde(default = "default_true")]
+    pub enable_replaygain: bool,
+    #[serde(default)]
+    pub enable_master_me: bool,
+    #[serde(default)]
+    pub enable_live_recording: bool,
+    #[serde(default = "default_true")]
+    pub enable_on_demand: bool,
+    #[serde(default)]
+    pub custom_liquidsoap_top: String,
+    #[serde(default)]
+    pub custom_liquidsoap_bottom: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl StationConfig {
@@ -95,6 +111,12 @@ impl StationConfig {
             harbor_password: "rustcast-dj-secret".to_string(),
             telnet_port: 1234,
             crossfade_secs: 2.0,
+            enable_replaygain: true,
+            enable_master_me: false,
+            enable_live_recording: false,
+            enable_on_demand: true,
+            custom_liquidsoap_top: String::new(),
+            custom_liquidsoap_bottom: String::new(),
         }
     }
 }
@@ -439,6 +461,32 @@ pub struct ApiKey {
     pub role: UserRole,
     pub last_used_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Update payload for station DSP, live recording, on-demand, and custom Liquidsoap settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StationDspSettings {
+    pub enable_replaygain: bool,
+    pub enable_master_me: bool,
+    pub enable_live_recording: bool,
+    pub enable_on_demand: bool,
+    #[serde(default)]
+    pub custom_liquidsoap_top: String,
+    #[serde(default)]
+    pub custom_liquidsoap_bottom: String,
+}
+
+/// Archived Live DJ broadcast recording.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveRecording {
+    pub id: u64,
+    pub station_id: u64,
+    pub dj_username: String,
+    pub title: String,
+    pub file_path: String,
+    pub file_size: u64,
+    pub duration_secs: u64,
+    pub recorded_at: DateTime<Utc>,
 }
 
 /// Real-time "Now Playing" snapshot for a station.

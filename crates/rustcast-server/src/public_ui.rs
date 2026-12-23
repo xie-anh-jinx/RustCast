@@ -1,6 +1,6 @@
 //! AzuraCast-style Public Station Page, Embeddable Player Widget, and M3U/PLS playlist generators.
 
-use rustcast_core::StationConfig;
+use rustcast_core::{Playlist, StationConfig};
 
 /// Renders a standard `#EXTM3U` stream playlist for external players (VLC, Winamp, Foobar2000).
 pub fn render_stream_m3u(station: &StationConfig, stream_url: &str) -> String {
@@ -102,6 +102,7 @@ pub fn render_public_station_page(station: &StationConfig) -> String {
       <div class="row" style="margin-top:0.5rem">
         <a class="btn" href="/public/{shortcode}/playlist.m3u">Download .M3U</a>
         <a class="btn" href="/public/{shortcode}/playlist.pls">Download .PLS</a>
+        <a class="btn" href="/public/{shortcode}/schedule">Weekly Schedule</a>
         <a class="btn" href="/public/{shortcode}/embed" target="_blank">Open Embed Widget</a>
         <a class="btn" href="/api/nowplaying/azura/{shortcode}" target="_blank">NowPlaying JSON</a>
       </div>
@@ -237,6 +238,93 @@ pub fn render_embed_player_page(station: &StationConfig) -> String {
       }} catch (_) {{}}
     }};
   </script>
+</body>
+</html>
+"#
+    )
+}
+
+fn day_name(d: u8) -> &'static str {
+    match d {
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        6 => "Sat",
+        7 => "Sun",
+        _ => "Daily",
+    }
+}
+
+/// Renders the AzuraCast-style Public Weekly Schedule Page (`/public/:shortcode/schedule`).
+pub fn render_public_schedule_page(station: &StationConfig, playlists: &[Playlist]) -> String {
+    let name = escape_html(&station.name);
+    let shortcode = escape_html(&station.shortcode);
+
+    let mut rows = String::new();
+    for pl in playlists.iter().filter(|p| p.is_enabled) {
+        let days = if pl.schedule_days.is_empty() {
+            "Every day".to_string()
+        } else {
+            pl.schedule_days
+                .iter()
+                .map(|&d| day_name(d))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let window = match (
+            pl.schedule_start_time.as_deref(),
+            pl.schedule_end_time.as_deref(),
+        ) {
+            (Some(s), Some(e)) if !s.is_empty() && !e.is_empty() => format!("{s} - {e}"),
+            _ => "24/7 Rotation".to_string(),
+        };
+        rows.push_str(&format!(
+            "<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+            escape_html(&pl.name),
+            pl.playlist_type.as_str(),
+            escape_html(&days),
+            escape_html(&window),
+        ));
+    }
+    if rows.is_empty() {
+        rows.push_str("<tr><td colspan=\"4\" class=\"muted\">24/7 AutoDJ Rotation (no scheduled shows yet).</td></tr>");
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{name} — Broadcast Schedule</title>
+  <style>
+    body {{
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: #0b1120; color: #f8fafc; padding: 2rem 1rem;
+    }}
+    .wrap {{ max-width: 820px; margin: 0 auto; }}
+    .card {{ background: #111827; border: 1px solid #1f2937; border-radius: 14px; padding: 1.4rem; }}
+    h1 {{ margin: 0 0 0.4rem; color: #f97316; font-size: 1.45rem; }}
+    .muted {{ color: #9ca3af; font-size: 0.9rem; }}
+    table {{ width: 100%; border-collapse: collapse; margin-top: 1rem; font-size: 0.9rem; }}
+    th, td {{ text-align: left; padding: 0.6rem 0.5rem; border-bottom: 1px solid #1f2937; }}
+    th {{ color: #9ca3af; }}
+    a {{ color: #f97316; text-decoration: none; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>{name} — Weekly Schedule</h1>
+      <div class="muted"><a href="/public/{shortcode}">&larr; Back to Public Radio Player</a></div>
+      <table>
+        <thead><tr><th>Show / Playlist</th><th>Type</th><th>Days</th><th>Hours</th></tr></thead>
+        <tbody>{rows}</tbody>
+      </table>
+    </div>
+  </div>
 </body>
 </html>
 "#

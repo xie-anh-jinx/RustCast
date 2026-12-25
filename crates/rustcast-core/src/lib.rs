@@ -498,6 +498,117 @@ pub struct SongReactionReport {
     pub score: i64,
 }
 
+/// Supported external video live-streaming platforms (Phase 17A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RtmpPlatform {
+    Youtube,
+    Tiktok,
+    Twitch,
+    Facebook,
+    Custom,
+}
+
+impl RtmpPlatform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Youtube => "youtube",
+            Self::Tiktok => "tiktok",
+            Self::Twitch => "twitch",
+            Self::Facebook => "facebook",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "youtube" | "yt" => Self::Youtube,
+            "tiktok" | "tt" => Self::Tiktok,
+            "twitch" => Self::Twitch,
+            "facebook" | "fb" => Self::Facebook,
+            _ => Self::Custom,
+        }
+    }
+
+    /// Standard RTMP ingest base URL for common platforms.
+    pub fn default_rtmp_url(self) -> &'static str {
+        match self {
+            Self::Youtube => "rtmps://a.rtmps.youtube.com/live2",
+            Self::Tiktok => "rtmp://push-rtmp-l11-sg01.tiktokcdn.com/game",
+            Self::Twitch => "rtmp://live.twitch.tv/app",
+            Self::Facebook => "rtmps://live-api-s.facebook.com:443/rtmp",
+            Self::Custom => "",
+        }
+    }
+}
+
+/// Output video orientation for RTMP simulcast targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoOrientation {
+    Landscape,
+    Portrait,
+    Source,
+}
+
+impl VideoOrientation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Landscape => "landscape",
+            Self::Portrait => "portrait",
+            Self::Source => "source",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "portrait" | "vertical" | "9:16" => Self::Portrait,
+            "source" | "native" => Self::Source,
+            _ => Self::Landscape,
+        }
+    }
+}
+
+/// Configured external RTMP push destination (YouTube Live, TikTok Live, Twitch, etc.).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RtmpTarget {
+    pub id: u64,
+    pub station_id: u64,
+    pub name: String,
+    pub platform: RtmpPlatform,
+    pub rtmp_url: String,
+    #[serde(skip_serializing)]
+    pub stream_key: String,
+    pub stream_key_masked: String,
+    pub orientation: VideoOrientation,
+    pub video_bitrate_kbps: u32,
+    pub is_enabled: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+impl RtmpTarget {
+    /// Masks a stream key for safe display in JSON responses and UI tables.
+    pub fn mask_key(key: &str) -> String {
+        let trimmed = key.trim();
+        if trimmed.len() <= 4 {
+            "••••".to_string()
+        } else {
+            format!("••••{}", &trimmed[trimmed.len() - 4..])
+        }
+    }
+
+    /// Combines the base RTMP URL and stream key without duplicating `/`.
+    pub fn full_push_url(&self) -> String {
+        let base = self.rtmp_url.trim().trim_end_matches('/');
+        let key = self.stream_key.trim().trim_start_matches('/');
+        if key.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}/{key}")
+        }
+    }
+}
+
 /// Real-time "Now Playing" snapshot for a station.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NowPlaying {

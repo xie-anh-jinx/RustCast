@@ -4,9 +4,9 @@ use chrono::{DateTime, Utc};
 use rustcast_core::{
     AnalyticsSummary, ApiKey, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount,
     ListenerSession, LiveRecording, Playlist, PlaylistType, Podcast, PodcastEpisode, RelayProtocol,
-    RemoteRelay, RustCastError, SongHistoryEntry, SongReactionReport, SongRequestView,
-    StationConfig, StationDspSettings, StationMount, TopSongReport, Track, User, UserRole,
-    Webhook, WebhookKind,
+    RemoteRelay, RtmpPlatform, RtmpTarget, RustCastError, SongHistoryEntry, SongReactionReport,
+    SongRequestView, StationConfig, StationDspSettings, StationMount, TopSongReport, Track, User,
+    UserRole, VideoOrientation, Webhook, WebhookKind,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
@@ -99,6 +99,39 @@ struct SongReactionReportRow {
     likes: i64,
     dislikes: i64,
     score: i64,
+}
+
+#[derive(Debug, FromRow)]
+struct RtmpTargetRow {
+    id: i64,
+    station_id: i64,
+    name: String,
+    platform: String,
+    rtmp_url: String,
+    stream_key: String,
+    orientation: String,
+    video_bitrate_kbps: i32,
+    is_enabled: bool,
+    created_at: DateTime<Utc>,
+}
+
+impl From<RtmpTargetRow> for RtmpTarget {
+    fn from(r: RtmpTargetRow) -> Self {
+        let masked = RtmpTarget::mask_key(&r.stream_key);
+        Self {
+            id: r.id as u64,
+            station_id: r.station_id as u64,
+            name: r.name,
+            platform: RtmpPlatform::from_str_lossy(&r.platform),
+            rtmp_url: r.rtmp_url,
+            stream_key: r.stream_key,
+            stream_key_masked: masked,
+            orientation: VideoOrientation::from_str_lossy(&r.orientation),
+            video_bitrate_kbps: r.video_bitrate_kbps.clamp(300, 12000) as u32,
+            is_enabled: r.is_enabled,
+            created_at: r.created_at,
+        }
+    }
 }
 
 impl From<SongReactionReportRow> for SongReactionReport {
@@ -2114,6 +2147,132 @@ impl Database {
         .map_err(map_db_err)?;
 
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 17A: Video Live Streaming & Multi-RTMP Targets (YouTube / TikTok)
+    // -------------------------------------------------------------------------
+
+    pub async fn list_rtmp_targets(
+        &self,
+        station_id: u64,
+    ) -> Result<Vec<RtmpTarget>, RustCastError> {
+        let rows = sqlx::query_as::<_, RtmpTargetRow>(
+            r#"
+            SELECT id, station_id, name, platform, rtmp_url, stream_key,
+                   orientation, video_bitrate_kbps, is_enabled, created_at
+            FROM station_rtmp_targets
+            WHERE station_id = $1
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(station_id as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn list_enabled_rtmp_targets(
+        &self,
+        station_id: u64,
+    ) -> Result<Vec<RtmpTarget>, RustCastError> {
+        let rows = sqlx::query_as::<_, RtmpTargetRow>(
+            r#"
+            SELECT id, station_id, name, platform, rtmp_url, stream_key,
+                   orientation, video_bitrate_kbps, is_enabled, created_at
+            FROM station_rtmp_targets
+            WHERE station_id = $1 AND is_enabled = TRUE
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(station_id as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_rtmp_target(
+        &self,
+        station_id: u64,
+        name: &str,
+        platform: RtmpPlatform,
+        rtmp_url: &str,
+        stream_key: &str,
+        orientation: VideoOrientation,
+        video_bitrate_kbps: u32,
+        is_enabled: bool,
+    ) -> Result<RtmpTarget, RustCastError> {
+        let row = sqlx::query_as::<_, RtmpTargetRow>(
+            r#"
+            INSERT INTO station_rtmp_targets (
+                station_id, name, platform, rtmp_url, stream_key,
+                orientation, video_bitrate_kbps, is_enabled
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING id, station_id, name, platform, rtmp_url, stream_key,
+                      orientation, video_bitrate_kbps, is_enabled, created_at
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(name)
+        .bind(platform.as_str())
+        .bind(rtmp_url)
+        .bind(stream_key)
+        .bind(orientation.as_str())
+        .bind(video_bitrate_kbps.clamp(300, 12000) as i32)
+        .bind(is_enabled)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.into())
+    }
+
+    pub async fn toggle_rtmp_target(
+        &self,
+        station_id: u64,
+        target_id: u64,
+        is_enabled: bool,
+    ) -> Result<Option<RtmpTarget>, RustCastError> {
+        let row = sqlx::query_as::<_, RtmpTargetRow>(
+            r#"
+            UPDATE station_rtmp_targets
+            SET is_enabled = $3
+            WHERE station_id = $1 AND id = $2
+            RETURNING id, station_id, name, platform, rtmp_url, stream_key,
+                      orientation, video_bitrate_kbps, is_enabled, created_at
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(target_id as i64)
+        .bind(is_enabled)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn delete_rtmp_target(
+        &self,
+        station_id: u64,
+        target_id: u64,
+    ) -> Result<bool, RustCastError> {
+        let res = sqlx::query(
+            "DELETE FROM station_rtmp_targets WHERE station_id = $1 AND id = $2",
+        )
+        .bind(station_id as i64)
+        .bind(target_id as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(res.rows_affected() > 0)
     }
 }
 

@@ -252,6 +252,33 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <tbody id="rel-rows"><tr><td colspan="4" class="muted">No remote relays configured.</td></tr></tbody>
         </table>
       </div>
+
+      <div class="card">
+        <h2>Video Live RTMP Targets (YouTube / TikTok / Twitch)</h2>
+        <div class="row">
+          <input type="text" id="rtmp-name" placeholder="Target Name (e.g. YouTube Main)" />
+          <select id="rtmp-platform" onchange="applyRtmpPreset()">
+            <option value="youtube">YouTube Live</option>
+            <option value="tiktok">TikTok Live</option>
+            <option value="twitch">Twitch</option>
+            <option value="facebook">Facebook Live</option>
+            <option value="custom">Custom RTMP</option>
+          </select>
+          <input type="text" id="rtmp-url" value="rtmps://a.rtmps.youtube.com/live2" placeholder="RTMP Server URL" style="min-width:240px" />
+          <input type="password" id="rtmp-key" placeholder="Stream Key" />
+          <select id="rtmp-orient">
+            <option value="landscape">16:9 Landscape</option>
+            <option value="portrait">9:16 Portrait (TikTok)</option>
+            <option value="source">Source</option>
+          </select>
+          <input type="number" id="rtmp-bitrate" value="2500" style="width:90px" title="Video bitrate (kbps)" />
+          <button class="primary" onclick="createRtmpTarget()">Add RTMP Target</button>
+        </div>
+        <table>
+          <thead><tr><th>Name</th><th>Platform</th><th>Server URL</th><th>Key</th><th>Profile</th><th>Actions</th></tr></thead>
+          <tbody id="rtmp-rows"><tr><td colspan="6" class="muted">No video RTMP targets configured.</td></tr></tbody>
+        </table>
+      </div>
     </section>
 
     <!-- TAB: DJS -->
@@ -508,7 +535,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       if (sse) sse.close();
       sse = new EventSource(`/api/nowplaying/sse?station=${encodeURIComponent(sc)}`);
       sse.onmessage = (ev) => { try { renderNowPlaying(JSON.parse(ev.data)); } catch (_) {} };
-      loadMedia(); loadPlaylists(); loadMounts(); loadRelays(); loadDjs(); loadPodcasts(); loadRecordings(); loadWebhooks();
+      loadMedia(); loadPlaylists(); loadMounts(); loadRelays(); loadRtmpTargets(); loadDjs(); loadPodcasts(); loadRecordings(); loadWebhooks();
     }
 
     async function saveDspSettings() {
@@ -622,6 +649,65 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       });
       const data = await res.json();
       toast(res.ok ? `Added relay "${data.name}"` : (data.error || 'Failed')); loadRelays();
+    }
+
+    function applyRtmpPreset() {
+      const p = document.getElementById('rtmp-platform').value;
+      const u = document.getElementById('rtmp-url');
+      const o = document.getElementById('rtmp-orient');
+      if (p === 'youtube') { u.value = 'rtmps://a.rtmps.youtube.com/live2'; o.value = 'landscape'; }
+      else if (p === 'tiktok') { u.value = 'rtmp://push-rtmp-l11-sg01.tiktokcdn.com/game'; o.value = 'portrait'; }
+      else if (p === 'twitch') { u.value = 'rtmp://live.twitch.tv/app'; o.value = 'landscape'; }
+      else if (p === 'facebook') { u.value = 'rtmps://live-api-s.facebook.com:443/rtmp'; o.value = 'landscape'; }
+      else { u.value = ''; }
+    }
+    async function loadRtmpTargets() {
+      const list = await (await fetch(`/api/stations/${currentShortcode}/rtmp-targets`)).json();
+      document.getElementById('rtmp-rows').innerHTML = list.length
+        ? list.map((t) => `<tr>
+            <td>${t.name}</td>
+            <td>${t.platform}</td>
+            <td class="muted">${t.rtmp_url}</td>
+            <td><code>${t.stream_key_masked}</code></td>
+            <td>${t.orientation} @ ${t.video_bitrate_kbps}k</td>
+            <td>
+              <button onclick="toggleRtmpTarget(${t.id}, ${!t.is_enabled})">${t.is_enabled ? 'Disable' : 'Enable'}</button>
+              <button class="danger" onclick="deleteRtmpTarget(${t.id})">Delete</button>
+            </td>
+          </tr>`).join('')
+        : '<tr><td colspan="6" class="muted">No video RTMP targets configured.</td></tr>';
+    }
+    async function createRtmpTarget() {
+      const res = await fetch(`/api/stations/${currentShortcode}/rtmp-targets`, {
+        method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          name: document.getElementById('rtmp-name').value.trim(),
+          platform: document.getElementById('rtmp-platform').value,
+          rtmp_url: document.getElementById('rtmp-url').value.trim(),
+          stream_key: document.getElementById('rtmp-key').value.trim(),
+          orientation: document.getElementById('rtmp-orient').value,
+          video_bitrate_kbps: parseInt(document.getElementById('rtmp-bitrate').value, 10) || 2500,
+        }),
+      });
+      const data = await res.json();
+      toast(res.ok ? `Added RTMP target "${data.name}"` : (data.error || 'Failed'));
+      if (res.ok) document.getElementById('rtmp-key').value = '';
+      loadRtmpTargets();
+    }
+    async function toggleRtmpTarget(id, enabled) {
+      const res = await fetch(`/api/stations/${currentShortcode}/rtmp-targets/${id}/toggle`, {
+        method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ is_enabled: enabled }),
+      });
+      toast(res.ok ? (enabled ? 'RTMP target enabled' : 'RTMP target disabled') : 'Failed to toggle');
+      loadRtmpTargets();
+    }
+    async function deleteRtmpTarget(id) {
+      const res = await fetch(`/api/stations/${currentShortcode}/rtmp-targets/${id}`, {
+        method: 'DELETE', headers: authHeaders(),
+      });
+      toast(res.ok ? 'Deleted RTMP target' : 'Failed to delete');
+      loadRtmpTargets();
     }
 
     async function loadDjs() {

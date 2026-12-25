@@ -26,6 +26,16 @@ impl EngineKind {
     }
 }
 
+/// Runtime status of an active browser video simulcast session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoLiveStatus {
+    pub is_live: bool,
+    pub dj: String,
+    pub hls_url: Option<String>,
+    pub rtmp_targets: Vec<String>,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Option<Database>,
@@ -36,6 +46,7 @@ pub struct AppState {
     pub jwt_secret: String,
     pub require_auth: bool,
     pub http_client: reqwest::Client,
+    pub video_live: Arc<RwLock<HashMap<String, VideoLiveStatus>>>,
 }
 
 impl AppState {
@@ -68,6 +79,7 @@ impl AppState {
             jwt_secret,
             require_auth,
             http_client,
+            video_live: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 

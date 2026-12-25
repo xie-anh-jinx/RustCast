@@ -24,9 +24,9 @@ use futures_util::StreamExt;
 use rustcast_core::{
     AnalyticsSummary, ApiKey, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount,
     EngineStatus, ListenerSession, LiveRecording, NowPlaying, Playlist, PlaylistType, Podcast,
-    PodcastEpisode, RelayProtocol, RemoteRelay, SongHistoryEntry, SongReactionReport,
-    SongRequestView, StationConfig, StationDspSettings, StationMount, TopSongReport, Track, User,
-    UserRole, Webhook, WebhookKind,
+    PodcastEpisode, RelayProtocol, RemoteRelay, RtmpPlatform, RtmpTarget, SongHistoryEntry,
+    SongReactionReport, SongRequestView, StationConfig, StationDspSettings, StationMount,
+    TopSongReport, Track, User, UserRole, VideoOrientation, Webhook, WebhookKind,
 };
 use rustcast_stream::{IcyInterleaver, DEFAULT_ICY_METAINT};
 use serde::{Deserialize, Serialize};
@@ -109,6 +109,19 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/stations/:shortcode/relays/:relay_id",
             delete(delete_relay),
+        )
+        // Phase 17A: Video Live RTMP Targets (YouTube, TikTok, Twitch, Facebook, Custom)
+        .route(
+            "/api/stations/:shortcode/rtmp-targets",
+            post(create_rtmp_target),
+        )
+        .route(
+            "/api/stations/:shortcode/rtmp-targets/:target_id/toggle",
+            post(toggle_rtmp_target),
+        )
+        .route(
+            "/api/stations/:shortcode/rtmp-targets/:target_id",
+            delete(delete_rtmp_target),
         )
         // Podcasts & episodes mutations
         .route("/api/stations/:shortcode/podcasts", post(create_podcast))
@@ -279,6 +292,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/stations/:shortcode/mounts", get(list_mounts))
         .route("/api/stations/:shortcode/relays", get(list_relays))
+        .route(
+            "/api/stations/:shortcode/rtmp-targets",
+            get(list_rtmp_targets),
+        )
+        .route(
+            "/api/stations/:shortcode/video/status",
+            get(station_video_status),
+        )
         .route("/api/stations/:shortcode/podcasts", get(list_podcasts))
         .route("/api/stations/:shortcode/schedule", get(station_schedule_json))
         .route("/api/stations/:shortcode/recordings", get(list_recordings))
@@ -3313,6 +3334,220 @@ fn verify_basic_auth(headers: &HeaderMap, expected_password: &str) -> bool {
         .split_once(':')
         .map(|(_, pass)| pass == expected_password)
         .unwrap_or(false)
+}
+
+// -----------------------------------------------------------------------------
+// Phase 17A: Video Live Streaming & Multi-RTMP Targets (YouTube / TikTok)
+// -----------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CreateRtmpTargetRequest {
+    name: String,
+    #[serde(default)]
+    platform: Option<String>,
+    #[serde(default)]
+    rtmp_url: Option<String>,
+    stream_key: String,
+    #[serde(default)]
+    orientation: Option<String>,
+    #[serde(default)]
+    video_bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    is_enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ToggleRtmpTargetRequest {
+    is_enabled: bool,
+}
+
+async fn list_rtmp_targets(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<RtmpTarget>>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let Some(db) = &state.db else {
+        return Ok(Json(Vec::new()));
+    };
+    let targets = db
+        .list_rtmp_targets(mount.station.id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(targets))
+}
+
+async fn create_rtmp_target(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Json(payload): Json<CreateRtmpTargetRequest>,
+) -> Result<(StatusCode, Json<RtmpTarget>), (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "station not found"))?;
+    let db = state.db.as_ref().ok_or_else(|| {
+        err_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL DATABASE_URL is required to persist RTMP targets",
+        )
+    })?;
+
+    let platform = RtmpPlatform::from_str_lossy(payload.platform.as_deref().unwrap_or("youtube"));
+    let rtmp_url = payload
+        .rtmp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| platform.default_rtmp_url())
+        .to_string();
+
+    if rtmp_url.is_empty()
+        || (!rtmp_url.starts_with("rtmp://") && !rtmp_url.starts_with("rtmps://"))
+    {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "rtmp_url must start with rtmp:// or rtmps://",
+        ));
+    }
+
+    let name = payload.name.trim();
+    if name.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "name is required"));
+    }
+
+    let stream_key = payload.stream_key.trim();
+    if stream_key.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "stream_key is required"));
+    }
+
+    let orientation = VideoOrientation::from_str_lossy(
+        payload
+            .orientation
+            .as_deref()
+            .unwrap_or(if platform == RtmpPlatform::Tiktok {
+                "portrait"
+            } else {
+                "landscape"
+            }),
+    );
+    let bitrate = payload.video_bitrate_kbps.unwrap_or(2500).clamp(300, 12000);
+    let enabled = payload.is_enabled.unwrap_or(true);
+
+    let created = db
+        .create_rtmp_target(
+            mount.station.id,
+            name,
+            platform,
+            &rtmp_url,
+            stream_key,
+            orientation,
+            bitrate,
+            enabled,
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    record_audit(
+        &state,
+        "admin",
+        "rtmp_target.create",
+        &shortcode,
+        &format!("{} ({})", created.name, created.platform.as_str()),
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn toggle_rtmp_target(
+    State(state): State<AppState>,
+    Path((shortcode, target_id)): Path<(String, u64)>,
+    Json(payload): Json<ToggleRtmpTargetRequest>,
+) -> Result<Json<RtmpTarget>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let db = state.db.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let updated = db
+        .toggle_rtmp_target(mount.station.id, target_id, payload.is_enabled)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(updated))
+}
+
+async fn delete_rtmp_target(
+    State(state): State<AppState>,
+    Path((shortcode, target_id)): Path<(String, u64)>,
+) -> Result<StatusCode, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let db = state.db.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let deleted = db
+        .delete_rtmp_target(mount.station.id, target_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if deleted {
+        record_audit(
+            &state,
+            "admin",
+            "rtmp_target.delete",
+            &shortcode,
+            &format!("target_id={target_id}"),
+        )
+        .await;
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+#[derive(Serialize)]
+struct VideoStatusResponse {
+    is_live: bool,
+    dj: Option<String>,
+    hls_url: Option<String>,
+    rtmp_targets: Vec<String>,
+    started_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+async fn station_video_status(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<VideoStatusResponse>, StatusCode> {
+    let _mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let live = state
+        .video_live
+        .read()
+        .expect("video_live lock poisoned")
+        .get(&shortcode)
+        .cloned();
+    if let Some(info) = live {
+        Ok(Json(VideoStatusResponse {
+            is_live: info.is_live,
+            dj: Some(info.dj),
+            hls_url: info.hls_url,
+            rtmp_targets: info.rtmp_targets,
+            started_at: Some(info.started_at),
+        }))
+    } else {
+        Ok(Json(VideoStatusResponse {
+            is_live: false,
+            dj: None,
+            hls_url: None,
+            rtmp_targets: Vec::new(),
+            started_at: None,
+        }))
+    }
 }
 
 #[cfg(test)]

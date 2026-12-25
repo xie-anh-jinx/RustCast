@@ -279,6 +279,27 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <tbody id="rtmp-rows"><tr><td colspan="6" class="muted">No video RTMP targets configured.</td></tr></tbody>
         </table>
       </div>
+
+      <div class="card">
+        <h2>24/7 Visual AutoDJ (&ldquo;Lofi Girl&rdquo; Mode)</h2>
+        <div class="muted" style="margin-bottom:0.65rem">
+          Stream your AutoDJ 24/7 to YouTube, TikTok &amp; Web HLS with a looped video/image background, real-time audio waveform visualizer, and auto-updating Now Playing ticker.
+        </div>
+        <div class="row" style="margin-bottom:0.65rem">
+          <input type="file" id="vis-bg-file" accept="video/mp4,video/webm,image/gif,image/png,image/jpeg,image/webp" />
+          <button onclick="uploadVisualBg()">Upload Loop Background</button>
+          <span id="vis-bg-label" class="muted">Default dark neon canvas</span>
+        </div>
+        <div class="row">
+          <label><input type="checkbox" id="vis-wave" checked /> Audio Visualizer</label>
+          <label><input type="checkbox" id="vis-np" checked /> Now Playing Bar</label>
+          <label><input type="checkbox" id="vis-rtmp" checked /> Push RTMP Targets</label>
+          <label><input type="checkbox" id="vis-hls" checked /> Publish Video HLS</label>
+          <button class="primary" onclick="startVisualAutoDj()">Start 24/7 Visual Stream</button>
+          <button class="danger" onclick="stopVisualAutoDj()">Stop Visual Stream</button>
+        </div>
+        <div id="vis-status" class="muted" style="margin-top:0.65rem">Status: Stopped</div>
+      </div>
     </section>
 
     <!-- TAB: DJS -->
@@ -535,7 +556,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       if (sse) sse.close();
       sse = new EventSource(`/api/nowplaying/sse?station=${encodeURIComponent(sc)}`);
       sse.onmessage = (ev) => { try { renderNowPlaying(JSON.parse(ev.data)); } catch (_) {} };
-      loadMedia(); loadPlaylists(); loadMounts(); loadRelays(); loadRtmpTargets(); loadDjs(); loadPodcasts(); loadRecordings(); loadWebhooks();
+      loadMedia(); loadPlaylists(); loadMounts(); loadRelays(); loadRtmpTargets(); loadVisualAutoDjStatus(); loadDjs(); loadPodcasts(); loadRecordings(); loadWebhooks();
     }
 
     async function saveDspSettings() {
@@ -708,6 +729,55 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       });
       toast(res.ok ? 'Deleted RTMP target' : 'Failed to delete');
       loadRtmpTargets();
+    }
+
+    async function loadVisualAutoDjStatus() {
+      const st = await (await fetch(`/api/stations/${currentShortcode}/visual-autodj/status`)).json();
+      document.getElementById('vis-bg-label').textContent = st.background_file
+        ? `Background: ${st.background_file.split('/').pop()}`
+        : 'Default dark neon canvas';
+      const el = document.getElementById('vis-status');
+      if (st.running) {
+        const targets = (st.rtmp_targets || []).join(', ') || 'HLS only';
+        el.innerHTML = `Status: <strong style="color:#34d399">RUNNING (PID ${st.pid || '-'})</strong> · Targets: ${targets}`
+          + (st.hls_url ? ` · <a href="${st.hls_url}" target="_blank">Video HLS</a>` : '');
+      } else {
+        el.textContent = 'Status: Stopped';
+      }
+    }
+    async function uploadVisualBg() {
+      const input = document.getElementById('vis-bg-file');
+      if (!input.files.length) return toast('Select a video or image background first');
+      const fd = new FormData();
+      fd.append('file', input.files[0]);
+      const res = await fetch(`/api/stations/${currentShortcode}/visual-autodj/background`, {
+        method: 'POST', headers: authHeaders(), body: fd,
+      });
+      const data = await res.json();
+      toast(res.ok ? `Uploaded background: ${data.filename}` : (data.error || 'Upload failed'));
+      loadVisualAutoDjStatus();
+    }
+    async function startVisualAutoDj() {
+      const res = await fetch(`/api/stations/${currentShortcode}/visual-autodj/start`, {
+        method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          show_visualizer: document.getElementById('vis-wave').checked,
+          show_nowplaying: document.getElementById('vis-np').checked,
+          enable_rtmp: document.getElementById('vis-rtmp').checked,
+          enable_hls: document.getElementById('vis-hls').checked,
+        }),
+      });
+      const data = await res.json();
+      toast(res.ok ? '24/7 Visual AutoDJ started!' : (data.error || 'Failed to start'));
+      loadVisualAutoDjStatus();
+    }
+    async function stopVisualAutoDj() {
+      const res = await fetch(`/api/stations/${currentShortcode}/visual-autodj/stop`, {
+        method: 'POST', headers: authHeaders(),
+      });
+      const data = await res.json();
+      toast(data.message || 'Stopped');
+      loadVisualAutoDjStatus();
     }
 
     async function loadDjs() {

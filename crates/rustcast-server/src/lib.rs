@@ -8,6 +8,7 @@ pub mod podcasts;
 pub mod public_ui;
 pub mod state;
 pub mod ui;
+pub mod visual_autodj;
 pub mod webdj;
 pub mod webhooks;
 
@@ -122,6 +123,19 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/stations/:shortcode/rtmp-targets/:target_id",
             delete(delete_rtmp_target),
+        )
+        // Phase 17B: 24/7 Visual AutoDJ ("Lofi Girl" Mode)
+        .route(
+            "/api/stations/:shortcode/visual-autodj/start",
+            post(start_visual_autodj),
+        )
+        .route(
+            "/api/stations/:shortcode/visual-autodj/stop",
+            post(stop_visual_autodj),
+        )
+        .route(
+            "/api/stations/:shortcode/visual-autodj/background",
+            post(upload_visual_autodj_background).layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
         )
         // Podcasts & episodes mutations
         .route("/api/stations/:shortcode/podcasts", post(create_podcast))
@@ -299,6 +313,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/stations/:shortcode/video/status",
             get(station_video_status),
+        )
+        .route(
+            "/api/stations/:shortcode/visual-autodj/status",
+            get(visual_autodj_status),
         )
         .route("/api/stations/:shortcode/podcasts", get(list_podcasts))
         .route("/api/stations/:shortcode/schedule", get(station_schedule_json))
@@ -3548,6 +3566,172 @@ async fn station_video_status(
             started_at: None,
         }))
     }
+}
+
+// -----------------------------------------------------------------------------
+// Phase 17B: 24/7 Visual AutoDJ ("Lofi Girl" Mode)
+// -----------------------------------------------------------------------------
+
+async fn visual_autodj_status(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<visual_autodj::VisualAutoDjStatus>, StatusCode> {
+    let _mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(state.visual_autodj.status(&shortcode).await))
+}
+
+async fn start_visual_autodj(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    payload: Option<Json<visual_autodj::VisualAutoDjConfig>>,
+) -> Result<Json<visual_autodj::VisualAutoDjStatus>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "station not found"))?;
+    let cfg = payload.map(|Json(c)| c).unwrap_or_default();
+
+    let rtmp_targets = if let Some(db) = &state.db {
+        db.list_enabled_rtmp_targets(mount.station.id)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    if (!cfg.enable_rtmp || rtmp_targets.is_empty()) && !cfg.enable_hls {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "enable HLS or configure at least one enabled RTMP target first",
+        ));
+    }
+
+    let audio_url = format!(
+        "http://{}:{}{}",
+        state.liq_cfg.rustcast_host, state.liq_cfg.rustcast_port, mount.station.mount_path
+    );
+
+    let status = state
+        .visual_autodj
+        .start(
+            mount,
+            &audio_url,
+            &state.liq_cfg.data_dir,
+            cfg,
+            &rtmp_targets,
+            &state.video_live,
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    record_audit(
+        &state,
+        "admin",
+        "visual_autodj.start",
+        &shortcode,
+        &format!("targets={}", status.rtmp_targets.len()),
+    )
+    .await;
+
+    Ok(Json(status))
+}
+
+async fn stop_visual_autodj(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let _mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let stopped = state
+        .visual_autodj
+        .stop(&shortcode, &state.video_live)
+        .await;
+    if stopped {
+        record_audit(&state, "admin", "visual_autodj.stop", &shortcode, "stopped").await;
+    }
+    Ok(Json(serde_json::json!({
+        "stopped": stopped,
+        "message": if stopped { "24/7 Visual AutoDJ stopped" } else { "24/7 Visual AutoDJ was not running" }
+    })))
+}
+
+async fn upload_visual_autodj_background(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    mut multipart: Multipart,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    let _mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "station not found"))?;
+
+    let visual_dir = state.liq_cfg.data_dir.join(&shortcode).join("visual");
+    tokio::fs::create_dir_all(&visual_dir)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?
+    {
+        let raw_name = field
+            .file_name()
+            .map(str::to_string)
+            .unwrap_or_else(|| "background.mp4".to_string());
+        let safe_name = media::sanitize_filename(&raw_name);
+        let ext = safe_name
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "mp4" | "webm" | "gif" | "png" | "jpg" | "jpeg" | "webp") {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "supported background formats: mp4, webm, gif, png, jpg, webp",
+            ));
+        }
+
+        let data = field
+            .bytes()
+            .await
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+        if data.is_empty() {
+            continue;
+        }
+
+        let target_path = visual_dir.join(format!("bg_{safe_name}"));
+        tokio::fs::write(&target_path, &data)
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        let path_str = target_path.to_string_lossy().to_string();
+        state.visual_autodj.set_background(&shortcode, path_str.clone());
+        record_audit(
+            &state,
+            "admin",
+            "visual_autodj.background",
+            &shortcode,
+            &safe_name,
+        )
+        .await;
+
+        return Ok(Json(serde_json::json!({
+            "background_file": path_str,
+            "filename": safe_name,
+            "size_bytes": data.len()
+        })));
+    }
+
+    Err(err_resp(
+        StatusCode::BAD_REQUEST,
+        "no background file field found in multipart upload",
+    ))
 }
 
 #[cfg(test)]

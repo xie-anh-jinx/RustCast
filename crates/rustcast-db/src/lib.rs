@@ -2608,6 +2608,56 @@ impl Database {
         Ok(row.map(Into::into))
     }
 
+    pub async fn find_tip_by_tx_reference(
+        &self,
+        station_id: u64,
+        tx_reference: &str,
+    ) -> Result<Option<TipRecord>, RustCastError> {
+        let row = sqlx::query_as::<_, TipRecordRow>(
+            r#"
+            SELECT id, station_id, target_type, dj_id, track_id, recipient_name, recipient_wallet,
+                   sender_name, message, provider, currency, amount_gross, platform_fee_bps,
+                   platform_fee_amount, recipient_net_amount, tx_reference, status, created_at
+            FROM station_tips
+            WHERE station_id = $1 AND tx_reference = $2
+            LIMIT 1
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(tx_reference)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn update_tip_status_by_tx_reference(
+        &self,
+        station_id: u64,
+        tx_reference: &str,
+        status: TipStatus,
+    ) -> Result<Option<TipRecord>, RustCastError> {
+        let row = sqlx::query_as::<_, TipRecordRow>(
+            r#"
+            UPDATE station_tips
+            SET status = $3
+            WHERE station_id = $1 AND tx_reference = $2
+            RETURNING id, station_id, target_type, dj_id, track_id, recipient_name, recipient_wallet,
+                      sender_name, message, provider, currency, amount_gross, platform_fee_bps,
+                      platform_fee_amount, recipient_net_amount, tx_reference, status, created_at
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(tx_reference)
+        .bind(status.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(Into::into))
+    }
+
     pub async fn tip_earnings_ledger(
         &self,
         station_id: u64,

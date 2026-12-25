@@ -4,6 +4,7 @@ pub mod auth;
 pub mod azura_compat;
 pub mod media;
 pub mod metrics;
+pub mod payments;
 pub mod podcasts;
 pub mod public_ui;
 pub mod rtmp_ingest;
@@ -374,6 +375,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/stations/:shortcode/tips/webhook/saweria",
             post(saweria_tip_webhook),
+        )
+        .route(
+            "/api/stations/:shortcode/tips/qris/checkout",
+            post(qris_tip_checkout),
+        )
+        .route(
+            "/api/stations/:shortcode/tips/webhook/midtrans",
+            post(midtrans_tip_webhook),
         )
         .route("/api/stations/:shortcode/podcasts", get(list_podcasts))
         .route("/api/stations/:shortcode/schedule", get(station_schedule_json))
@@ -4244,6 +4253,44 @@ async fn submit_station_tip(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    // Phase 18B: Replay-attack guard for tx_reference (on-chain tx_hash / order_id)
+    if let Some(ref_str) = tx_ref {
+        if let Some(db) = &state.db {
+            if db
+                .find_tip_by_tx_reference(mount.station.id, ref_str)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return Err(err_resp(
+                    StatusCode::CONFLICT,
+                    "this transaction reference has already been credited",
+                ));
+            }
+        } else if state.tip_hub.has_tx_reference(&shortcode, ref_str) {
+            return Err(err_resp(
+                StatusCode::CONFLICT,
+                "this transaction reference has already been credited",
+            ));
+        }
+
+        // Phase 18B: On-chain Web3 verification when tx_hash / signature is provided
+        match provider {
+            TipPaymentProvider::Web3Evm => {
+                if let Err(reason) = payments::verify_evm_tx(&state.http_client, ref_str).await {
+                    return Err(err_resp(StatusCode::BAD_REQUEST, reason));
+                }
+            }
+            TipPaymentProvider::Web3Solana => {
+                if let Err(reason) = payments::verify_solana_tx(&state.http_client, ref_str).await {
+                    return Err(err_resp(StatusCode::BAD_REQUEST, reason));
+                }
+            }
+            _ => {}
+        }
+    }
+
     let record = if let Some(db) = &state.db {
         db.create_tip(
             mount.station.id,
@@ -4342,6 +4389,260 @@ async fn saweria_tip_webhook(
     };
 
     submit_station_tip(State(state), Path(shortcode), Json(req)).await
+}
+
+#[derive(Deserialize)]
+struct QrisCheckoutRequest {
+    target_type: String,
+    dj_id: Option<u64>,
+    track_id: Option<u64>,
+    recipient_name: Option<String>,
+    sender_name: String,
+    #[serde(default)]
+    message: String,
+    amount_idr: u64,
+}
+
+#[derive(Deserialize)]
+struct MidtransWebhookPayload {
+    order_id: String,
+    status_code: String,
+    gross_amount: String,
+    transaction_status: String,
+    #[serde(default)]
+    signature_key: String,
+}
+
+/// `POST /api/stations/:shortcode/tips/qris/checkout`
+/// Creates a Pending tip and generates a Midtrans dynamic QRIS code (or local demo checkout).
+async fn qris_tip_checkout(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Json(payload): Json<QrisCheckoutRequest>,
+) -> Result<(StatusCode, Json<payments::QrisCheckoutResponse>), (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "station not found"))?;
+
+    if payload.amount_idr < 1000 {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "minimum QRIS tip is Rp 1.000",
+        ));
+    }
+
+    let target_type = TipTargetType::from_str_lossy(&payload.target_type);
+    let mut recipient_name = payload
+        .recipient_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut recipient_wallet: Option<String> = None;
+
+    if target_type == TipTargetType::Artist {
+        let track_id = payload.track_id.ok_or_else(|| {
+            err_resp(
+                StatusCode::BAD_REQUEST,
+                "track_id is required when tipping an independent artist",
+            )
+        })?;
+        if let Some(db) = &state.db {
+            let track = db
+                .get_track(mount.station.id, track_id)
+                .await
+                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "track not found"))?;
+            if !track.is_independent || !track.artist_tipping_enabled {
+                return Err(err_resp(
+                    StatusCode::FORBIDDEN,
+                    "only whitelisted independent artist tracks can receive artist tips",
+                ));
+            }
+            recipient_name = Some(format!("{} — {}", track.artist, track.title));
+            recipient_wallet = track.artist_payout_info.or(track.artist_wallet_address);
+        }
+    } else if let (Some(db), Some(dj_id)) = (&state.db, payload.dj_id) {
+        if let Ok(Some(dj)) = db.get_dj_account(mount.station.id, dj_id).await {
+            recipient_name = Some(dj.display_name);
+            recipient_wallet = dj.payout_info.or(dj.wallet_address);
+        }
+    }
+
+    let final_recipient = recipient_name.unwrap_or_else(|| format!("{} Host", mount.station.name));
+    let sender_name = if payload.sender_name.trim().is_empty() {
+        "QRIS Supporter".to_string()
+    } else {
+        payload.sender_name.trim().chars().take(60).collect()
+    };
+    let clean_msg = tips::sanitize_tip_message(&payload.message);
+    let amount_f = payload.amount_idr as f64;
+    let (fee_amount, net_amount) = calculate_tip_split(amount_f, DEFAULT_TIP_PLATFORM_FEE_BPS);
+    let order_id = format!("RCTIP-{}-{}", shortcode, chrono::Utc::now().timestamp_millis());
+
+    let midtrans_res = payments::create_midtrans_qris_charge(
+        &state.http_client,
+        &order_id,
+        payload.amount_idr,
+        &format!("Tip {}", final_recipient),
+    )
+    .await
+    .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+
+    let (mode, qr_url, qr_string) = match midtrans_res {
+        Some((url, qr)) => ("midtrans_live".to_string(), url, qr),
+        None => ("demo".to_string(), None, Some(format!("RUSTCAST-QRIS-DEMO:{order_id}"))),
+    };
+
+    let tip_id = if let Some(db) = &state.db {
+        let rec = db
+            .create_tip(
+                mount.station.id,
+                target_type,
+                payload.dj_id,
+                payload.track_id,
+                &final_recipient,
+                recipient_wallet.as_deref(),
+                &sender_name,
+                &clean_msg,
+                TipPaymentProvider::Qris,
+                "IDR",
+                amount_f,
+                DEFAULT_TIP_PLATFORM_FEE_BPS,
+                fee_amount,
+                net_amount,
+                Some(&order_id),
+                TipStatus::Pending,
+            )
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        rec.id
+    } else {
+        let id = state.tip_hub.next_id();
+        state.tip_hub.store_pending(
+            &shortcode,
+            TipRecord {
+                id,
+                station_id: mount.station.id,
+                target_type,
+                dj_id: payload.dj_id,
+                track_id: payload.track_id,
+                recipient_name: final_recipient,
+                recipient_wallet,
+                sender_name,
+                message: clean_msg,
+                provider: TipPaymentProvider::Qris,
+                currency: "IDR".into(),
+                amount_gross: amount_f,
+                platform_fee_bps: DEFAULT_TIP_PLATFORM_FEE_BPS,
+                platform_fee_amount: fee_amount,
+                recipient_net_amount: net_amount,
+                tx_reference: Some(order_id.clone()),
+                status: TipStatus::Pending,
+                created_at: chrono::Utc::now(),
+            },
+        );
+        id
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(payments::QrisCheckoutResponse {
+            order_id,
+            mode,
+            amount_idr: payload.amount_idr,
+            platform_fee_idr: fee_amount,
+            recipient_net_idr: net_amount,
+            qr_url,
+            qr_string,
+            tip_id,
+            webhook_url: format!("/api/stations/{shortcode}/tips/webhook/midtrans"),
+        }),
+    ))
+}
+
+/// `POST /api/stations/:shortcode/tips/webhook/midtrans`
+/// Verifies Midtrans SHA-512 signature, confirms the pending QRIS tip, and broadcasts the live alert!
+async fn midtrans_tip_webhook(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Json(payload): Json<MidtransWebhookPayload>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "station not found"))?;
+
+    if let Ok(server_key) = std::env::var("RUSTCAST_MIDTRANS_SERVER_KEY") {
+        if !server_key.trim().is_empty()
+            && !payments::verify_midtrans_signature(
+                &payload.order_id,
+                &payload.status_code,
+                &payload.gross_amount,
+                server_key.trim(),
+                &payload.signature_key,
+            )
+        {
+            return Err(err_resp(
+                StatusCode::UNAUTHORIZED,
+                "invalid Midtrans SHA-512 signature_key",
+            ));
+        }
+    }
+
+    let is_paid = matches!(
+        payload.transaction_status.to_ascii_lowercase().as_str(),
+        "settlement" | "capture"
+    );
+    if !is_paid {
+        return Ok(Json(serde_json::json!({
+            "order_id": payload.order_id,
+            "status": payload.transaction_status,
+            "confirmed": false
+        })));
+    }
+
+    let confirmed = if let Some(db) = &state.db {
+        let updated = db
+            .update_tip_status_by_tx_reference(
+                mount.station.id,
+                &payload.order_id,
+                TipStatus::Confirmed,
+            )
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Some(tip) = updated {
+            state.tip_hub.publish(&shortcode, tip.clone());
+            Some(tip)
+        } else {
+            None
+        }
+    } else {
+        state
+            .tip_hub
+            .confirm_by_tx_reference(&shortcode, &payload.order_id)
+    };
+
+    let Some(tip) = confirmed else {
+        return Err(err_resp(
+            StatusCode::NOT_FOUND,
+            "pending QRIS tip order_id not found",
+        ));
+    };
+
+    info!(
+        station = %shortcode,
+        order_id = %payload.order_id,
+        amount = tip.amount_gross,
+        "confirmed Midtrans QRIS tip and dispatched live alert"
+    );
+
+    Ok(Json(serde_json::json!({
+        "order_id": payload.order_id,
+        "confirmed": true,
+        "tip": tip
+    })))
 }
 
 async fn list_station_tips(

@@ -66,6 +66,47 @@ impl TipHub {
             .unwrap_or_default()
     }
 
+    pub fn has_tx_reference(&self, shortcode: &str, tx_ref: &str) -> bool {
+        let guard = self.recent.read().expect("tip recent lock poisoned");
+        guard
+            .get(shortcode)
+            .map(|buf| {
+                buf.iter()
+                    .any(|t| t.tx_reference.as_deref() == Some(tx_ref))
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn store_pending(&self, shortcode: &str, tip: TipRecord) {
+        let mut rec = self.recent.write().expect("tip recent lock poisoned");
+        let buf = rec.entry(shortcode.to_string()).or_default();
+        buf.push_front(tip);
+        while buf.len() > MAX_RECENT_TIPS {
+            buf.pop_back();
+        }
+    }
+
+    pub fn confirm_by_tx_reference(
+        &self,
+        shortcode: &str,
+        tx_ref: &str,
+    ) -> Option<TipRecord> {
+        let updated = {
+            let mut rec = self.recent.write().expect("tip recent lock poisoned");
+            let buf = rec.get_mut(shortcode)?;
+            let found = buf
+                .iter_mut()
+                .find(|t| t.tx_reference.as_deref() == Some(tx_ref))?;
+            found.status = rustcast_core::TipStatus::Confirmed;
+            found.clone()
+        };
+        let guard = self.channels.read().expect("tip channels lock poisoned");
+        if let Some(tx) = guard.get(shortcode) {
+            let _ = tx.send(updated.clone());
+        }
+        Some(updated)
+    }
+
     /// Computes an in-memory earnings ledger when PostgreSQL is not configured.
     pub fn ephemeral_ledger(&self, shortcode: &str) -> Vec<TipEarningsLedgerRow> {
         let tips = self.list_recent(shortcode, MAX_RECENT_TIPS);
@@ -331,3 +372,4 @@ mod tests {
         assert_eq!(sanitize_tip_message("Dasar ANJING keren"), "Dasar ****** keren");
     }
 }
+

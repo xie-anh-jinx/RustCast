@@ -555,7 +555,8 @@ pub fn render_public_station_page(station: &StationConfig) -> String {
 
         <div class="dash-grid">
           <div class="np-hero neu-raised">
-            <div class="np-hero-bg" id="hero-art-bg" style="background-image:url('/api/stations/{shortcode}/art/0')"></div>
+            <video class="np-hero-bg" id="hero-art-video" src="/assets/lofi-girl.mp4" autoplay loop muted playsinline style="width:100%;height:100%;object-fit:cover"></video>
+            <div class="np-hero-bg" id="hero-art-bg" style="display:none"></div>
             <div class="np-hero-overlay"></div>
             <div class="np-hero-inner">
               <div class="live-tag"><span class="dot" id="np-dot"></span><span id="np-mode-label">SYNCHRONIZING</span></div>
@@ -651,7 +652,8 @@ pub fn render_public_station_page(station: &StationConfig) -> String {
     <aside class="right-rail">
       <div class="rail-title">Now Playing</div>
       <div class="card neu-raised" style="padding:1rem">
-        <img class="art-cover" id="rail-art" src="/api/stations/{shortcode}/art/0" alt="Artwork" />
+        <video class="art-cover" id="rail-art-video" src="/assets/lofi-girl.mp4" autoplay loop muted playsinline></video>
+        <img class="art-cover" id="rail-art" style="display:none" alt="Artwork" />
         <div style="font-weight:700;margin-top:0.75rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="rail-title">{name}</div>
         <div style="font-size:0.82rem;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="rail-artist">Live Stream</div>
         <div style="display:flex;align-items:center;gap:0.45rem;margin-top:0.55rem;font-size:0.78rem;color:var(--dim)">
@@ -679,7 +681,8 @@ pub fn render_public_station_page(station: &StationConfig) -> String {
   <!-- Fixed Bottom Spotify-like Player Bar -->
   <div class="bottom-bar">
     <div class="bar-left">
-      <img class="bar-thumb" id="bar-art" src="/api/stations/{shortcode}/art/0" alt="" />
+      <video class="bar-thumb" id="bar-art-video" src="/assets/lofi-girl.mp4" autoplay loop muted playsinline></video>
+      <img class="bar-thumb" id="bar-art" style="display:none" alt="" />
       <div class="bar-meta">
         <div class="bar-title" id="bar-title">{name}</div>
         <div class="bar-artist" id="bar-artist">Live Radio</div>
@@ -878,7 +881,7 @@ pub fn render_embed_player_page(station: &StationConfig) -> String {
       border: 1px solid rgba(63,63,70,0.5); border-radius: 14px; padding: 0.75rem;
       box-shadow: 4px 4px 10px #000, -3px -3px 8px #27272a;
     }}
-    img {{ width: 56px; height: 56px; border-radius: 10px; object-fit: cover; }}
+    img, video {{ width: 56px; height: 56px; border-radius: 10px; object-fit: cover; }}
     .meta {{ flex: 1; min-width: 0; }}
     .title {{ font-weight: 700; font-size: 0.95rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #e879f9; }}
     .sub {{ font-size: 0.8rem; color: #a1a1aa; }}
@@ -887,7 +890,7 @@ pub fn render_embed_player_page(station: &StationConfig) -> String {
 </head>
 <body>
   <div class="box">
-    <img src="/api/stations/{shortcode}/art/0" alt="Art" />
+    <video src="/assets/lofi-girl.mp4" autoplay loop muted playsinline></video>
     <div class="meta">
       <div class="title" id="np-title">{name}</div>
       <div class="sub" id="np-sub">Connecting...</div>

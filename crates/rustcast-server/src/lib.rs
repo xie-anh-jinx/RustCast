@@ -223,6 +223,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(index_handler))
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics::prometheus_metrics))
+        .route("/assets/lofi-girl.mp4", get(serve_lofi_girl_fallback))
         // Authentication (Argon2 + JWT)
         .route("/api/auth/setup", post(auth_setup))
         .route("/api/auth/login", post(auth_login))
@@ -715,6 +716,19 @@ async fn public_playlist_pls(
     ))
 }
 
+static LOFI_GIRL_MP4: &[u8] = include_bytes!("../../../assets/lofi-girl-fallback.mp4");
+
+/// Serves the built-in looping Lofi Girl video used whenever a track has no cover art.
+async fn serve_lofi_girl_fallback() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .body(Body::from(LOFI_GIRL_MP4))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn station_album_art(
     State(state): State<AppState>,
     Path((shortcode, track_id)): Path<(String, u64)>,
@@ -743,6 +757,7 @@ async fn station_album_art(
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, mime)
                     .header(header::CACHE_CONTROL, "public, max-age=86400")
+                    .header(HeaderName::from_static("x-rustcast-art-default"), "false")
                     .body(Body::from(bytes))
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()));
             }
@@ -751,6 +766,7 @@ async fn station_album_art(
 
     Ok(Response::builder()
         .status(StatusCode::OK)
+        .header(HeaderName::from_static("x-rustcast-art-default"), "true")
         .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
         .header(header::CACHE_CONTROL, "public, max-age=3600")
         .body(Body::from(media::DEFAULT_COVER_SVG))

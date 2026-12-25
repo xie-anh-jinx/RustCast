@@ -147,7 +147,14 @@ impl VisualAutoDjManager {
         self.stop(&shortcode, video_live).await;
 
         if cfg.background_path.is_none() {
-            cfg.background_path = self.get_background(&shortcode);
+            cfg.background_path = self.get_background(&shortcode).or_else(|| {
+                let default_lofi = Path::new("assets/lofi-girl-fallback.mp4");
+                if default_lofi.exists() {
+                    Some(default_lofi.to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            });
         }
 
         let visual_dir = data_dir.join(&shortcode).join("visual");

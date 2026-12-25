@@ -3,6 +3,7 @@ FROM rust:1-bookworm AS builder
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
+COPY assets ./assets
 COPY crates ./crates
 
 RUN cargo build --release -p rustcast-server
@@ -20,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY --from=builder /app/target/release/rustcast-server /usr/local/bin/rustcast-server
+COPY assets ./assets
 
 RUN mkdir -p /app/media /app/data && chown -R rustcast:rustcast /app
 USER rustcast

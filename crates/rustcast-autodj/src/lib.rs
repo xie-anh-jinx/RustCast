@@ -77,6 +77,10 @@ mod tests {
             album: None,
             file_path: "first.mp3".into(),
             duration_secs: 180,
+            is_independent: false,
+            artist_tipping_enabled: false,
+            artist_wallet_address: None,
+            artist_payout_info: None,
         });
         queue.enqueue(Track {
             id: 2,
@@ -86,6 +90,10 @@ mod tests {
             album: None,
             file_path: "second.mp3".into(),
             duration_secs: 200,
+            is_independent: false,
+            artist_tipping_enabled: false,
+            artist_wallet_address: None,
+            artist_payout_info: None,
         });
 
         assert_eq!(queue.len(), 2);

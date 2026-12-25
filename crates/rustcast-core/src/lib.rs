@@ -149,6 +149,18 @@ pub struct Track {
     pub album: Option<String>,
     pub file_path: String,
     pub duration_secs: u64,
+    /// True when the track belongs to an independent artist/band eligible for direct listener tips.
+    #[serde(default)]
+    pub is_independent: bool,
+    /// Enables listener tipping for this independent track.
+    #[serde(default)]
+    pub artist_tipping_enabled: bool,
+    /// Optional Web3 wallet address (EVM / Solana) for direct artist payouts.
+    #[serde(default)]
+    pub artist_wallet_address: Option<String>,
+    /// Optional fiat payout info (QRIS / bank / Saweria handle).
+    #[serde(default)]
+    pub artist_payout_info: Option<String>,
 }
 
 /// AzuraCast-compatible playlist scheduling mode.
@@ -318,6 +330,12 @@ pub struct DjAccount {
     pub username: String,
     pub display_name: String,
     pub is_active: bool,
+    #[serde(default = "default_true")]
+    pub tipping_enabled: bool,
+    #[serde(default)]
+    pub wallet_address: Option<String>,
+    #[serde(default)]
+    pub payout_info: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -607,6 +625,150 @@ impl RtmpTarget {
             format!("{base}/{key}")
         }
     }
+}
+
+/// Default platform fee in basis points (500 bps = 5.00%).
+pub const DEFAULT_TIP_PLATFORM_FEE_BPS: u32 = 500;
+
+/// Calculates `(platform_fee_amount, recipient_net_amount)` for a gross tip amount and fee in bps.
+pub fn calculate_tip_split(amount_gross: f64, fee_bps: u32) -> (f64, f64) {
+    let gross = if amount_gross.is_finite() && amount_gross > 0.0 {
+        amount_gross
+    } else {
+        0.0
+    };
+    let clamped_bps = fee_bps.min(5000) as f64;
+    let fee = ((gross * clamped_bps / 10_000.0) * 1_000_000.0).round() / 1_000_000.0;
+    let net = ((gross - fee).max(0.0) * 1_000_000.0).round() / 1_000_000.0;
+    (fee, net)
+}
+
+/// Recipient category for a listener tip (Host/DJ vs whitelisted Independent Artist/Track).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TipTargetType {
+    Dj,
+    Artist,
+}
+
+impl TipTargetType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dj => "dj",
+            Self::Artist => "artist",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "artist" | "band" | "track" | "indie" => Self::Artist,
+            _ => Self::Dj,
+        }
+    }
+}
+
+/// Supported hybrid payment providers (Web3 EVM/Solana + QRIS / Saweria).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TipPaymentProvider {
+    Web3Evm,
+    Web3Solana,
+    Qris,
+    Saweria,
+}
+
+impl TipPaymentProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Web3Evm => "web3_evm",
+            Self::Web3Solana => "web3_solana",
+            Self::Qris => "qris",
+            Self::Saweria => "saweria",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "web3_evm" | "evm" | "eth" | "usdc" => Self::Web3Evm,
+            "web3_solana" | "solana" | "sol" => Self::Web3Solana,
+            "saweria" => Self::Saweria,
+            _ => Self::Qris,
+        }
+    }
+}
+
+/// Lifecycle state of a tip transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TipStatus {
+    Pending,
+    Confirmed,
+    Settled,
+    Rejected,
+}
+
+impl TipStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Confirmed => "confirmed",
+            Self::Settled => "settled",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "pending" => Self::Pending,
+            "settled" | "paid" => Self::Settled,
+            "rejected" | "failed" => Self::Rejected,
+            _ => Self::Confirmed,
+        }
+    }
+}
+
+/// Individual listener tip/sawer transaction (with automatic 5% platform fee split).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TipRecord {
+    pub id: u64,
+    pub station_id: u64,
+    pub target_type: TipTargetType,
+    pub dj_id: Option<u64>,
+    pub track_id: Option<u64>,
+    pub recipient_name: String,
+    pub recipient_wallet: Option<String>,
+    pub sender_name: String,
+    pub message: String,
+    pub provider: TipPaymentProvider,
+    pub currency: String,
+    pub amount_gross: f64,
+    pub platform_fee_bps: u32,
+    pub platform_fee_amount: f64,
+    pub recipient_net_amount: f64,
+    pub tx_reference: Option<String>,
+    pub status: TipStatus,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Aggregated earnings ledger row per DJ or Independent Artist & currency.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TipEarningsLedgerRow {
+    pub target_type: TipTargetType,
+    pub recipient_name: String,
+    pub currency: String,
+    pub tip_count: i64,
+    pub gross_total: f64,
+    pub platform_fee_total: f64,
+    pub net_total: f64,
+}
+
+/// Top supporter leaderboard entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopSupporterRow {
+    pub sender_name: String,
+    pub currency: String,
+    pub tip_count: i64,
+    pub total_amount: f64,
 }
 
 /// Real-time "Now Playing" snapshot for a station.

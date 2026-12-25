@@ -1,6 +1,7 @@
 //! Shared application state for RustCast server (PostgreSQL + dynamic mounts + pluggable AudioEngine).
 
 use crate::rtmp_ingest::RtmpIngestManager;
+use crate::tips::TipHub;
 use crate::visual_autodj::VisualAutoDjManager;
 use rustcast_autodj::{AudioEngine, LiquidsoapConfig, LiquidsoapEngine, NativePassthroughEngine};
 use rustcast_core::StationConfig;
@@ -51,6 +52,7 @@ pub struct AppState {
     pub video_live: Arc<RwLock<HashMap<String, VideoLiveStatus>>>,
     pub visual_autodj: VisualAutoDjManager,
     pub rtmp_ingest: RtmpIngestManager,
+    pub tip_hub: TipHub,
 }
 
 impl AppState {
@@ -86,6 +88,7 @@ impl AppState {
             video_live: Arc::new(RwLock::new(HashMap::new())),
             visual_autodj: VisualAutoDjManager::new(),
             rtmp_ingest: RtmpIngestManager::new(),
+            tip_hub: TipHub::new(),
         }
     }
 

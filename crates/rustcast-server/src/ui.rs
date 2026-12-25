@@ -117,6 +117,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     <button class="nav-btn" onclick="showTab('dsp', this)">Audio DSP &amp; Custom .liq</button>
     <button class="nav-btn" onclick="showTab('podcasts', this)">Podcasts &amp; Recordings</button>
     <button class="nav-btn" onclick="showTab('webhooks', this)">Webhooks</button>
+    <button class="nav-btn" onclick="showTab('tipping', this)">Tipping &amp; Indie (5%)</button>
     <button class="nav-btn" onclick="showTab('analytics', this)">Analytics &amp; Reports</button>
 
     <div class="nav-label">System</div>
@@ -334,6 +335,60 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <table>
           <thead><tr><th>Username</th><th>Display Name</th><th>Status</th></tr></thead>
           <tbody id="dj-rows"><tr><td colspan="3" class="muted">No DJ accounts configured.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB: TIPPING & INDIE WHITELIST (PHASE 18A) -->
+    <section id="tab-tipping" class="tab">
+      <div class="card">
+        <h2>Live Tip Alert Overlay &amp; Saweria Webhook (5% Platform Fee)</h2>
+        <div class="muted" style="margin-bottom:0.65rem">
+          Hybrid tipping supports <strong>Web3 (EVM/Solana)</strong> + <strong>QRIS / Saweria</strong>. Every confirmed tip splits <strong>95% to Host/Indie Artist</strong> and <strong>5% platform fee</strong>.
+        </div>
+        <div id="tip-urls-box" class="muted" style="line-height:1.8"></div>
+      </div>
+
+      <div class="card">
+        <h2>Indie Artist Track Whitelist (Only Independent Songs Can Be Tipped)</h2>
+        <div class="row">
+          <select id="indie-track-id" style="min-width:240px"></select>
+          <label><input type="checkbox" id="indie-flag" checked /> Independent Artist</label>
+          <label><input type="checkbox" id="indie-tip-on" checked /> Enable Artist Tips</label>
+          <input type="text" id="indie-wallet" placeholder="Artist Web3 Wallet (0x... / Sol)" style="min-width:220px" />
+          <input type="text" id="indie-payout" placeholder="QRIS / Bank / Saweria Info" style="min-width:200px" />
+          <button class="primary" onclick="saveIndieTrack()">Save Indie Whitelist</button>
+        </div>
+        <table>
+          <thead><tr><th>ID</th><th>Track &amp; Artist</th><th>Indie</th><th>Wallet / Payout</th></tr></thead>
+          <tbody id="indie-rows"><tr><td colspan="4" class="muted">No tracks marked as independent yet.</td></tr></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>DJ / Host Payout Settings</h2>
+        <div class="row">
+          <select id="tip-dj-id" style="min-width:180px"></select>
+          <label><input type="checkbox" id="tip-dj-on" checked /> Tipping Enabled</label>
+          <input type="text" id="tip-dj-wallet" placeholder="DJ Web3 Wallet (0x... / Sol)" style="min-width:220px" />
+          <input type="text" id="tip-dj-payout" placeholder="DJ QRIS / Bank / Saweria" style="min-width:200px" />
+          <button class="primary" onclick="saveDjTipping()">Save DJ Payout</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Earnings Ledger (95% Recipient / 5% Platform Fee)</h2>
+        <table>
+          <thead><tr><th>Type</th><th>Recipient</th><th>Currency</th><th>Tips</th><th>Gross</th><th>5% Fee</th><th>95% Net</th></tr></thead>
+          <tbody id="tip-ledger-rows"><tr><td colspan="7" class="muted">No confirmed tips yet.</td></tr></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>Recent Tips &amp; Payout Settlement</h2>
+        <table>
+          <thead><tr><th>Sender</th><th>Recipient</th><th>Provider</th><th>Gross / Net</th><th>Message</th><th>Status</th></tr></thead>
+          <tbody id="tip-recent-rows"><tr><td colspan="6" class="muted">No tips recorded yet.</td></tr></tbody>
         </table>
       </div>
     </section>
@@ -575,7 +630,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       if (sse) sse.close();
       sse = new EventSource(`/api/nowplaying/sse?station=${encodeURIComponent(sc)}`);
       sse.onmessage = (ev) => { try { renderNowPlaying(JSON.parse(ev.data)); } catch (_) {} };
-      loadMedia(); loadPlaylists(); loadMounts(); loadRelays(); loadRtmpTargets(); loadVisualAutoDjStatus(); loadRtmpIngestStatus(); loadDjs(); loadPodcasts(); loadRecordings(); loadWebhooks();
+      loadMedia(); loadPlaylists(); loadMounts(); loadRelays(); loadRtmpTargets(); loadVisualAutoDjStatus(); loadRtmpIngestStatus(); loadDjs(); loadPodcasts(); loadRecordings(); loadWebhooks(); loadTippingAdmin();
     }
 
     async function saveDspSettings() {
@@ -838,6 +893,90 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const data = await res.json();
       toast(data.message || 'Stopped');
       loadRtmpIngestStatus();
+    }
+
+    async function loadTippingAdmin() {
+      const origin = location.origin;
+      document.getElementById('tip-urls-box').innerHTML =
+        `OBS Alert Overlay: <a href="/public/${currentShortcode}/alerts" target="_blank"><code>${origin}/public/${currentShortcode}/alerts</code></a> `
+        + `(add <code>?tts=1</code> for Indonesian TTS)<br/>`
+        + `Saweria Webhook URL: <code>${origin}/api/stations/${currentShortcode}/tips/webhook/saweria</code>`;
+
+      const [tracks, djs, ledger, tips] = await Promise.all([
+        fetch(`/api/stations/${currentShortcode}/media`).then((r) => r.json()).catch(() => []),
+        fetch(`/api/stations/${currentShortcode}/djs`).then((r) => r.json()).catch(() => []),
+        fetch(`/api/stations/${currentShortcode}/tips/ledger`).then((r) => r.json()).catch(() => []),
+        fetch(`/api/stations/${currentShortcode}/tips`).then((r) => r.json()).catch(() => []),
+      ]);
+
+      const tSel = document.getElementById('indie-track-id');
+      tSel.innerHTML = tracks.length
+        ? tracks.map((t) => `<option value="${t.id}">#${t.id} ${t.artist} - ${t.title}</option>`).join('')
+        : '<option value="">No tracks uploaded yet</option>';
+
+      const indieOnly = tracks.filter((t) => t.is_independent);
+      document.getElementById('indie-rows').innerHTML = indieOnly.length
+        ? indieOnly.map((t) => `<tr><td>${t.id}</td><td>${t.artist} — ${t.title}</td><td>${t.artist_tipping_enabled ? 'Tipping ON' : 'Disabled'}</td><td class="muted">${t.artist_wallet_address || t.artist_payout_info || '—'}</td></tr>`).join('')
+        : '<tr><td colspan="4" class="muted">No tracks marked as independent yet.</td></tr>';
+
+      const dSel = document.getElementById('tip-dj-id');
+      dSel.innerHTML = djs.length
+        ? djs.map((d) => `<option value="${d.id}">${d.display_name} (${d.username})</option>`).join('')
+        : '<option value="">No DJs configured</option>';
+
+      document.getElementById('tip-ledger-rows').innerHTML = ledger.length
+        ? ledger.map((l) => `<tr><td>${l.target_type}</td><td>${l.recipient_name}</td><td>${l.currency}</td><td>${l.tip_count}</td><td>${l.gross_total}</td><td>${l.platform_fee_total}</td><td><strong>${l.net_total}</strong></td></tr>`).join('')
+        : '<tr><td colspan="7" class="muted">No confirmed tips yet.</td></tr>';
+
+      document.getElementById('tip-recent-rows').innerHTML = tips.length
+        ? tips.map((t) => `<tr>
+            <td>${t.sender_name}</td>
+            <td>${t.recipient_name} (${t.target_type})</td>
+            <td>${t.provider}</td>
+            <td>${t.amount_gross} ${t.currency} <span class="muted">(net ${t.recipient_net_amount})</span></td>
+            <td class="muted">${t.message || '—'}</td>
+            <td>${t.status} ${t.status === 'confirmed' ? `<button onclick="settleTip(${t.id})">Mark Settled</button>` : ''}</td>
+          </tr>`).join('')
+        : '<tr><td colspan="6" class="muted">No tips recorded yet.</td></tr>';
+    }
+    async function saveIndieTrack() {
+      const id = document.getElementById('indie-track-id').value;
+      if (!id) return toast('Upload a track first');
+      const res = await fetch(`/api/stations/${currentShortcode}/media/${id}/indie`, {
+        method: 'PUT', headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          is_independent: document.getElementById('indie-flag').checked,
+          artist_tipping_enabled: document.getElementById('indie-tip-on').checked,
+          artist_wallet_address: document.getElementById('indie-wallet').value.trim() || null,
+          artist_payout_info: document.getElementById('indie-payout').value.trim() || null,
+        }),
+      });
+      const data = await res.json();
+      toast(res.ok ? `Updated indie status for "${data.title}"` : (data.error || 'Failed'));
+      loadTippingAdmin();
+    }
+    async function saveDjTipping() {
+      const id = document.getElementById('tip-dj-id').value;
+      if (!id) return toast('Create a DJ account first');
+      const res = await fetch(`/api/stations/${currentShortcode}/djs/${id}/tipping`, {
+        method: 'PUT', headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          tipping_enabled: document.getElementById('tip-dj-on').checked,
+          wallet_address: document.getElementById('tip-dj-wallet').value.trim() || null,
+          payout_info: document.getElementById('tip-dj-payout').value.trim() || null,
+        }),
+      });
+      const data = await res.json();
+      toast(res.ok ? `Updated payout for DJ ${data.display_name}` : (data.error || 'Failed'));
+      loadTippingAdmin();
+    }
+    async function settleTip(id) {
+      const res = await fetch(`/api/stations/${currentShortcode}/tips/${id}/status`, {
+        method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ status: 'settled' }),
+      });
+      toast(res.ok ? `Tip #${id} marked as settled` : 'Failed to settle tip');
+      loadTippingAdmin();
     }
 
     async function loadDjs() {

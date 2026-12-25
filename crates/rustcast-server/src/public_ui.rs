@@ -529,6 +529,7 @@ pub fn render_public_station_page(station: &StationConfig) -> String {
         <li class="nav-item"><button onclick="switchTab('history', this)"><span class="nav-ico">&#128337;</span>Recently Played</button></li>
         <li class="nav-item"><button onclick="switchTab('schedule', this)"><span class="nav-ico">&#128197;</span>Schedule</button></li>
         <li class="nav-item"><button onclick="switchTab('podcasts', this)"><span class="nav-ico">&#127897;</span>Podcasts</button></li>
+        <li class="nav-item"><button onclick="switchTab('tipping', this)"><span class="nav-ico">&#128150;</span>Tip / Sawer</button></li>
         <li class="nav-item"><button onclick="window.location.href='/public/{shortcode}/dj'"><span class="nav-ico">&#127908;</span>Web DJ Studio</button></li>
       </ul>
       <div style="padding:0.5rem">
@@ -550,6 +551,7 @@ pub fn render_public_station_page(station: &StationConfig) -> String {
             <button class="btn grad-accent" style="padding:0.6rem 1.2rem" onclick="togglePlay()" id="hero-play-btn">&#9654; Listen Live</button>
             <button class="btn btn-ghost" onclick="reactSong('like')">&#128077; Like Track</button>
             <button class="btn btn-ghost" onclick="reactSong('dislike')">&#128078; Dislike</button>
+            <button class="btn btn-ghost" onclick="switchTab('tipping')">&#128150; Tip / Sawer</button>
           </div>
         </div>
 
@@ -646,6 +648,56 @@ pub fn render_public_station_page(station: &StationConfig) -> String {
           </table>
         </div>
       </section>
+
+      <!-- TAB: HYBRID TIP / SAWER -->
+      <section id="pane-tipping" class="tab-pane">
+        <div class="card neu-raised">
+          <h2 style="margin:0 0 0.35rem;font-size:1.25rem">Tip / Sawer — Support Host &amp; Indie Artists</h2>
+          <p style="margin:0 0 0.9rem;font-size:0.84rem;color:var(--muted)">
+            Hybrid payments (Web3 EVM/Solana + QRIS / Saweria). <strong>95%</strong> goes directly to the Host or Independent Artist, <strong>5%</strong> platform fee.
+          </p>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:0.65rem;margin-bottom:0.75rem">
+            <select id="tip-target-type" onchange="onTipTargetChange()" style="background:#09090b;color:#fafafa;border:1px solid #3f3f46;padding:0.5rem;border-radius:10px">
+              <option value="dj">Tip Penyiar / Host (DJ)</option>
+              <option value="artist">Tip Artist / Band Indie (Whitelisted Only)</option>
+            </select>
+            <select id="tip-recipient-select" style="background:#09090b;color:#fafafa;border:1px solid #3f3f46;padding:0.5rem;border-radius:10px"></select>
+            <select id="tip-provider" onchange="updateTipPreview()" style="background:#09090b;color:#fafafa;border:1px solid #3f3f46;padding:0.5rem;border-radius:10px">
+              <option value="qris">QRIS (IDR)</option>
+              <option value="saweria">Saweria (IDR)</option>
+              <option value="web3_evm">Web3 EVM (USDC / ETH)</option>
+              <option value="web3_solana">Web3 Solana (SOL)</option>
+            </select>
+            <input type="number" id="tip-amount" value="25000" min="0.0001" step="any" oninput="updateTipPreview()" placeholder="Amount" style="background:#09090b;color:#fafafa;border:1px solid #3f3f46;padding:0.5rem;border-radius:10px" />
+          </div>
+          <div style="display:flex;gap:0.65rem;flex-wrap:wrap;margin-bottom:0.75rem">
+            <input type="text" id="tip-sender" placeholder="Your Name" style="background:#09090b;color:#fafafa;border:1px solid #3f3f46;padding:0.5rem 0.75rem;border-radius:10px;min-width:170px" />
+            <input type="text" id="tip-msg" placeholder="Message for the live broadcast (appears on OBS/YouTube/TikTok!)" style="background:#09090b;color:#fafafa;border:1px solid #3f3f46;padding:0.5rem 0.75rem;border-radius:10px;flex:1;min-width:220px" />
+            <input type="text" id="tip-tx" placeholder="TX Hash / QRIS Ref (optional)" style="background:#09090b;color:#fafafa;border:1px solid #3f3f46;padding:0.5rem 0.75rem;border-radius:10px;min-width:190px" />
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap">
+            <div id="tip-split-preview" style="font-size:0.82rem;color:#c084fc">95% to Recipient · 5% Platform Fee</div>
+            <button class="btn grad-accent" style="padding:0.55rem 1.25rem" onclick="sendTip()">Send Tip / Sawer</button>
+          </div>
+        </div>
+
+        <div class="dash-grid">
+          <div class="card neu-raised" style="margin-bottom:0">
+            <h3 style="margin:0 0 0.65rem;font-size:1rem">Recent Tips</h3>
+            <table>
+              <thead><tr><th>From</th><th>To</th><th>Amount</th><th>Message</th></tr></thead>
+              <tbody id="pub-tip-rows"><tr><td colspan="4" style="color:var(--dim)">Be the first to send a tip!</td></tr></tbody>
+            </table>
+          </div>
+          <div class="card neu-raised" style="margin-bottom:0">
+            <h3 style="margin:0 0 0.65rem;font-size:1rem">Top Supporters</h3>
+            <table>
+              <thead><tr><th>Supporter</th><th>Tips</th><th>Total</th></tr></thead>
+              <tbody id="pub-sup-rows"><tr><td colspan="3" style="color:var(--dim)">No supporters yet.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
     </main>
 
     <!-- Right Sidebar (Spotify-like Now Playing Rail) -->
@@ -720,6 +772,7 @@ pub fn render_public_station_page(station: &StationConfig) -> String {
       if (id === 'history') loadHistory();
       if (id === 'schedule') loadSchedule();
       if (id === 'podcasts') loadPodcasts();
+      if (id === 'tipping') loadTippingPublic();
     }}
 
     function updatePlayButtons() {{
@@ -787,6 +840,85 @@ pub fn render_public_station_page(station: &StationConfig) -> String {
     const es = new EventSource(`/api/nowplaying/sse?station=${{encodeURIComponent(shortcode)}}`);
     es.onmessage = (ev) => {{
       try {{ renderNP(JSON.parse(ev.data)); loadHistory(); }} catch (_) {{}}
+    }};
+
+    let tipOptionsCache = null;
+    async function loadTippingPublic() {{
+      const [opts, tips, board] = await Promise.all([
+        fetch(`/api/stations/${{shortcode}}/tips/options`).then((r) => r.json()).catch(() => null),
+        fetch(`/api/stations/${{shortcode}}/tips`).then((r) => r.json()).catch(() => []),
+        fetch(`/api/stations/${{shortcode}}/tips/leaderboard`).then((r) => r.json()).catch(() => []),
+      ]);
+      tipOptionsCache = opts;
+      onTipTargetChange();
+      updateTipPreview();
+      document.getElementById('pub-tip-rows').innerHTML = tips.length
+        ? tips.slice(0, 12).map((t) => `<tr><td><strong>${{t.sender_name}}</strong></td><td>${{t.recipient_name}}</td><td>${{t.amount_gross}} ${{t.currency}}</td><td style="color:var(--muted)">${{t.message || '—'}}</td></tr>`).join('')
+        : '<tr><td colspan="4" style="color:var(--dim)">Be the first to send a tip!</td></tr>';
+      document.getElementById('pub-sup-rows').innerHTML = board.length
+        ? board.map((s) => `<tr><td><strong>${{s.sender_name}}</strong></td><td>${{s.tip_count}}</td><td>${{s.total_amount}} ${{s.currency}}</td></tr>`).join('')
+        : '<tr><td colspan="3" style="color:var(--dim)">No supporters yet.</td></tr>';
+    }}
+    function onTipTargetChange() {{
+      const kind = document.getElementById('tip-target-type').value;
+      const sel = document.getElementById('tip-recipient-select');
+      if (kind === 'artist') {{
+        const list = tipOptionsCache?.indie_tracks || [];
+        sel.innerHTML = list.length
+          ? list.map((t) => `<option value="${{t.id}}">${{t.artist}} — ${{t.title}} (Indie)</option>`).join('')
+          : '<option value="">No whitelisted independent tracks yet</option>';
+      }} else {{
+        const djs = tipOptionsCache?.djs || [];
+        const liveName = tipOptionsCache?.live_dj_name || 'Live Host';
+        sel.innerHTML = `<option value="">On-Air Host (${{liveName}})</option>`
+          + djs.map((d) => `<option value="${{d.id}}">${{d.display_name}}</option>`).join('');
+      }}
+    }}
+    function updateTipPreview() {{
+      const prov = document.getElementById('tip-provider').value;
+      const amt = parseFloat(document.getElementById('tip-amount').value) || 0;
+      const cur = prov === 'web3_evm' ? 'USDC' : (prov === 'web3_solana' ? 'SOL' : 'IDR');
+      const fee = +(amt * 0.05).toFixed(4);
+      const net = +(amt - fee).toFixed(4);
+      document.getElementById('tip-split-preview').textContent =
+        `Split: ${{net}} ${{cur}} (95%) to Recipient · ${{fee}} ${{cur}} (5%) Platform Fee`;
+    }}
+    async function sendTip() {{
+      const kind = document.getElementById('tip-target-type').value;
+      const selVal = document.getElementById('tip-recipient-select').value;
+      if (kind === 'artist' && !selVal) return toast('No whitelisted independent track selected');
+      const prov = document.getElementById('tip-provider').value;
+      const cur = prov === 'web3_evm' ? 'USDC' : (prov === 'web3_solana' ? 'SOL' : 'IDR');
+      const res = await fetch(`/api/stations/${{shortcode}}/tips`, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{
+          target_type: kind,
+          dj_id: kind === 'dj' && selVal ? parseInt(selVal, 10) : null,
+          track_id: kind === 'artist' ? parseInt(selVal, 10) : null,
+          sender_name: document.getElementById('tip-sender').value.trim() || 'Listener',
+          message: document.getElementById('tip-msg').value.trim(),
+          provider: prov,
+          currency: cur,
+          amount_gross: parseFloat(document.getElementById('tip-amount').value) || 0,
+          tx_reference: document.getElementById('tip-tx').value.trim() || null,
+        }}),
+      }});
+      const data = await res.json();
+      if (res.ok) {{
+        toast(`Thank you! Tipped ${{data.amount_gross}} ${{data.currency}} to ${{data.recipient_name}}!`);
+        document.getElementById('tip-msg').value = '';
+        loadTippingPublic();
+      }} else {{
+        toast(data.error || 'Tip failed');
+      }}
+    }}
+    const tipEs = new EventSource(`/api/stations/${{encodeURIComponent(shortcode)}}/tips/sse`);
+    tipEs.onmessage = (ev) => {{
+      try {{
+        const t = JSON.parse(ev.data);
+        toast(`💖 ${{t.sender_name}} tipped ${{t.amount_gross}} ${{t.currency}} to ${{t.recipient_name}}!`);
+      }} catch (_) {{}}
     }};
 
     function onSearchInput() {{ loadRequests(); }}

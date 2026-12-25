@@ -755,6 +755,10 @@ mod tests {
             album: None,
             file_path: "media/rustcast/m83.mp3".into(),
             duration_secs: 243,
+            is_independent: false,
+            artist_tipping_enabled: false,
+            artist_wallet_address: None,
+            artist_payout_info: None,
         }];
         let m3u = render_m3u_playlist("Night Rotation", &tracks);
         assert!(m3u.starts_with("#EXTM3U"));

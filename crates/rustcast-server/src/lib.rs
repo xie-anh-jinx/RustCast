@@ -8,6 +8,7 @@ pub mod podcasts;
 pub mod public_ui;
 pub mod rtmp_ingest;
 pub mod state;
+pub mod tips;
 pub mod ui;
 pub mod visual_autodj;
 pub mod webdj;
@@ -24,11 +25,13 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use rustcast_core::{
-    AnalyticsSummary, ApiKey, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount,
-    EngineStatus, ListenerSession, LiveRecording, NowPlaying, Playlist, PlaylistType, Podcast,
-    PodcastEpisode, RelayProtocol, RemoteRelay, RtmpPlatform, RtmpTarget, SongHistoryEntry,
-    SongReactionReport, SongRequestView, StationConfig, StationDspSettings, StationMount,
-    TopSongReport, Track, User, UserRole, VideoOrientation, Webhook, WebhookKind,
+    calculate_tip_split, AnalyticsSummary, ApiKey, AudioFormat, AuditLogEntry, CreateStationInput,
+    DjAccount, EngineStatus, ListenerSession, LiveRecording, NowPlaying, Playlist, PlaylistType,
+    Podcast, PodcastEpisode, RelayProtocol, RemoteRelay, RtmpPlatform, RtmpTarget,
+    SongHistoryEntry, SongReactionReport, SongRequestView, StationConfig, StationDspSettings,
+    StationMount, TipEarningsLedgerRow, TipPaymentProvider, TipRecord, TipStatus, TipTargetType,
+    TopSongReport, TopSupporterRow, Track, User, UserRole, VideoOrientation, Webhook, WebhookKind,
+    DEFAULT_TIP_PLATFORM_FEE_BPS,
 };
 use rustcast_stream::{IcyInterleaver, DEFAULT_ICY_METAINT};
 use serde::{Deserialize, Serialize};
@@ -147,6 +150,19 @@ pub fn build_router(state: AppState) -> Router {
             "/api/stations/:shortcode/rtmp-ingest/stop",
             post(stop_rtmp_ingest),
         )
+        // Phase 18A: Indie Artist Whitelist, DJ Tipping Config & Payout Settlement (protected)
+        .route(
+            "/api/stations/:shortcode/media/:track_id/indie",
+            axum::routing::put(update_track_indie_tipping),
+        )
+        .route(
+            "/api/stations/:shortcode/djs/:dj_id/tipping",
+            axum::routing::put(update_dj_tipping),
+        )
+        .route(
+            "/api/stations/:shortcode/tips/:tip_id/status",
+            post(update_tip_status),
+        )
         // Podcasts & episodes mutations
         .route("/api/stations/:shortcode/podcasts", post(create_podcast))
         .route(
@@ -234,6 +250,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/public/:shortcode/playlist.m3u", get(public_playlist_m3u))
         .route("/public/:shortcode/playlist.pls", get(public_playlist_pls))
         .route("/public/:shortcode/schedule", get(public_schedule_page))
+        .route("/public/:shortcode/alerts", get(public_tip_alerts_page))
         .route("/public/:shortcode/dj", get(webdj::webdj_page))
         .route("/ws/dj/:shortcode", get(webdj::webdj_ws))
         .route("/ws/relay", get(webdj::webdj_relay_ws))
@@ -332,6 +349,31 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/stations/:shortcode/rtmp-ingest/status",
             get(rtmp_ingest_status),
+        )
+        // Phase 18A: Hybrid Tipping / Sawer System (Web3 + QRIS/Saweria, 5% platform fee)
+        .route(
+            "/api/stations/:shortcode/tips/options",
+            get(station_tip_options),
+        )
+        .route(
+            "/api/stations/:shortcode/tips",
+            get(list_station_tips).post(submit_station_tip),
+        )
+        .route(
+            "/api/stations/:shortcode/tips/sse",
+            get(station_tips_sse),
+        )
+        .route(
+            "/api/stations/:shortcode/tips/ledger",
+            get(station_tip_ledger),
+        )
+        .route(
+            "/api/stations/:shortcode/tips/leaderboard",
+            get(station_tip_leaderboard),
+        )
+        .route(
+            "/api/stations/:shortcode/tips/webhook/saweria",
+            post(saweria_tip_webhook),
         )
         .route("/api/stations/:shortcode/podcasts", get(list_podcasts))
         .route("/api/stations/:shortcode/schedule", get(station_schedule_json))
@@ -1323,6 +1365,10 @@ async fn list_media(
                 album: s.album,
                 file_path: s.file_path,
                 duration_secs: s.duration_secs,
+                is_independent: false,
+                artist_tipping_enabled: false,
+                artist_wallet_address: None,
+                artist_payout_info: None,
             })
             .collect();
         Ok(Json(tracks))
@@ -1376,6 +1422,10 @@ async fn scan_media(
                 album: item.album,
                 file_path: item.file_path,
                 duration_secs: item.duration_secs,
+                is_independent: false,
+                artist_tipping_enabled: false,
+                artist_wallet_address: None,
+                artist_payout_info: None,
             });
         }
     }
@@ -1452,6 +1502,10 @@ async fn upload_media(
                 album: meta.album,
                 file_path: meta.file_path,
                 duration_secs: meta.duration_secs,
+                is_independent: false,
+                artist_tipping_enabled: false,
+                artist_wallet_address: None,
+                artist_payout_info: None,
             }
         };
 
@@ -3848,6 +3902,543 @@ async fn stop_rtmp_ingest(
         "stopped": stopped,
         "message": if stopped { "OBS / RTMP Ingest stopped" } else { "OBS / RTMP Ingest was not running" }
     })))
+}
+
+// -----------------------------------------------------------------------------
+// Phase 18A: Hybrid Tipping / Sawer System (Web3 + QRIS/Saweria, 5% Platform Fee)
+// -----------------------------------------------------------------------------
+
+async fn public_tip_alerts_page(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Html<String>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Html(tips::render_tip_alert_overlay(&mount.station)))
+}
+
+#[derive(Deserialize)]
+struct UpdateTrackIndieRequest {
+    is_independent: bool,
+    #[serde(default = "default_indie_true")]
+    artist_tipping_enabled: bool,
+    artist_wallet_address: Option<String>,
+    artist_payout_info: Option<String>,
+}
+
+fn default_indie_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct UpdateDjTippingRequest {
+    tipping_enabled: bool,
+    wallet_address: Option<String>,
+    payout_info: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SubmitTipRequest {
+    target_type: String,
+    dj_id: Option<u64>,
+    track_id: Option<u64>,
+    recipient_name: Option<String>,
+    sender_name: String,
+    #[serde(default)]
+    message: String,
+    provider: String,
+    currency: Option<String>,
+    amount_gross: f64,
+    tx_reference: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateTipStatusRequest {
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct SaweriaWebhookPayload {
+    donator_name: Option<String>,
+    amount_raw: Option<f64>,
+    message: Option<String>,
+    id: Option<String>,
+    /// Optional custom routing: "artist" or "dj"
+    target_type: Option<String>,
+    track_id: Option<u64>,
+    dj_id: Option<u64>,
+}
+
+async fn update_track_indie_tipping(
+    State(state): State<AppState>,
+    Path((shortcode, track_id)): Path<(String, u64)>,
+    Json(payload): Json<UpdateTrackIndieRequest>,
+) -> Result<Json<Track>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "station not found"))?;
+    let db = state.db.as_ref().ok_or_else(|| {
+        err_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL DATABASE_URL is required to update Indie Artist whitelist",
+        )
+    })?;
+
+    let wallet = payload
+        .artist_wallet_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let payout = payload
+        .artist_payout_info
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let updated = db
+        .update_track_indie_tipping(
+            mount.station.id,
+            track_id,
+            payload.is_independent,
+            payload.artist_tipping_enabled,
+            wallet,
+            payout,
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "track not found"))?;
+
+    record_audit(
+        &state,
+        "admin",
+        "track.indie_tipping",
+        &shortcode,
+        &format!(
+            "track_id={} indie={} tipping={}",
+            track_id, updated.is_independent, updated.artist_tipping_enabled
+        ),
+    )
+    .await;
+
+    Ok(Json(updated))
+}
+
+async fn update_dj_tipping(
+    State(state): State<AppState>,
+    Path((shortcode, dj_id)): Path<(String, u64)>,
+    Json(payload): Json<UpdateDjTippingRequest>,
+) -> Result<Json<DjAccount>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "station not found"))?;
+    let db = state.db.as_ref().ok_or_else(|| {
+        err_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL DATABASE_URL is required to update DJ tipping settings",
+        )
+    })?;
+
+    let wallet = payload
+        .wallet_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let payout = payload
+        .payout_info
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let updated = db
+        .update_dj_tipping(
+            mount.station.id,
+            dj_id,
+            payload.tipping_enabled,
+            wallet,
+            payout,
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "DJ account not found"))?;
+
+    record_audit(
+        &state,
+        "admin",
+        "dj.tipping_update",
+        &shortcode,
+        &format!("dj_id={} enabled={}", dj_id, updated.tipping_enabled),
+    )
+    .await;
+
+    Ok(Json(updated))
+}
+
+async fn station_tip_options(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let np = mount.now_playing();
+
+    let (djs, indie_tracks) = if let Some(db) = &state.db {
+        let all_djs = db
+            .list_dj_accounts(mount.station.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.is_active && d.tipping_enabled)
+            .collect::<Vec<_>>();
+        let indie = db
+            .list_indie_tippable_tracks(mount.station.id)
+            .await
+            .unwrap_or_default();
+        (all_djs, indie)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    // Match current playing track against whitelisted independent tracks (if any)
+    let np_lower = np.stream_title.to_ascii_lowercase();
+    let current_indie_track = indie_tracks.iter().find(|t| {
+        let title_l = t.title.to_ascii_lowercase();
+        !title_l.is_empty() && np_lower.contains(&title_l)
+    });
+
+    Ok(Json(serde_json::json!({
+        "station": mount.station.name,
+        "shortcode": shortcode,
+        "platform_fee_bps": DEFAULT_TIP_PLATFORM_FEE_BPS,
+        "platform_fee_percent": 5.0,
+        "providers": ["web3_evm", "web3_solana", "qris", "saweria"],
+        "dj_tip_available": true,
+        "live_dj_name": if np.is_live { np.artist.clone().unwrap_or_else(|| "Live Host".into()) } else { mount.station.name.clone() },
+        "djs": djs,
+        "artist_tip_available": current_indie_track.is_some(),
+        "current_indie_track": current_indie_track,
+        "indie_tracks": indie_tracks,
+        "alerts_overlay_url": format!("/public/{shortcode}/alerts"),
+        "saweria_webhook_url": format!("/api/stations/{shortcode}/tips/webhook/saweria")
+    })))
+}
+
+async fn submit_station_tip(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Json(payload): Json<SubmitTipRequest>,
+) -> Result<(StatusCode, Json<TipRecord>), (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "station not found"))?;
+
+    if !payload.amount_gross.is_finite() || payload.amount_gross <= 0.0 {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "amount_gross must be a positive number",
+        ));
+    }
+
+    let sender = payload.sender_name.trim();
+    let sender_name = if sender.is_empty() {
+        "Anonymous Listener".to_string()
+    } else {
+        sender.chars().take(60).collect()
+    };
+
+    let target_type = TipTargetType::from_str_lossy(&payload.target_type);
+    let provider = TipPaymentProvider::from_str_lossy(&payload.provider);
+    let currency = payload
+        .currency
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match provider {
+            TipPaymentProvider::Web3Evm => "USDC".to_string(),
+            TipPaymentProvider::Web3Solana => "SOL".to_string(),
+            TipPaymentProvider::Qris | TipPaymentProvider::Saweria => "IDR".to_string(),
+        });
+
+    let mut recipient_name = payload
+        .recipient_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut recipient_wallet: Option<String> = None;
+    let mut resolved_dj_id = payload.dj_id;
+    let mut resolved_track_id = payload.track_id;
+
+    match target_type {
+        TipTargetType::Artist => {
+            // Strictly enforce Indie Artist whitelist when PostgreSQL is active
+            let track_id = payload.track_id.ok_or_else(|| {
+                err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "track_id is required when tipping an independent artist",
+                )
+            })?;
+            if let Some(db) = &state.db {
+                let track = db
+                    .get_track(mount.station.id, track_id)
+                    .await
+                    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                    .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "track not found"))?;
+                if !track.is_independent || !track.artist_tipping_enabled {
+                    return Err(err_resp(
+                        StatusCode::FORBIDDEN,
+                        "only whitelisted independent artist tracks can receive artist tips",
+                    ));
+                }
+                recipient_name = Some(format!("{} — {}", track.artist, track.title));
+                recipient_wallet = track.artist_wallet_address.or(track.artist_payout_info);
+                resolved_track_id = Some(track.id);
+                resolved_dj_id = None;
+            } else {
+                recipient_name =
+                    Some(recipient_name.unwrap_or_else(|| format!("Indie Track #{track_id}")));
+            }
+        }
+        TipTargetType::Dj => {
+            if let (Some(db), Some(dj_id)) = (&state.db, payload.dj_id) {
+                let dj = db
+                    .get_dj_account(mount.station.id, dj_id)
+                    .await
+                    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                    .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "DJ account not found"))?;
+                if !dj.tipping_enabled {
+                    return Err(err_resp(
+                        StatusCode::FORBIDDEN,
+                        "tipping is disabled for this DJ",
+                    ));
+                }
+                recipient_name = Some(dj.display_name);
+                recipient_wallet = dj.wallet_address.or(dj.payout_info);
+                resolved_dj_id = Some(dj.id);
+                resolved_track_id = None;
+            } else {
+                let np = mount.now_playing();
+                let fallback_host = if np.is_live {
+                    np.artist.unwrap_or_else(|| "Live Host".into())
+                } else {
+                    format!("{} Host", mount.station.name)
+                };
+                recipient_name = Some(recipient_name.unwrap_or(fallback_host));
+            }
+        }
+    }
+
+    let final_recipient = recipient_name.unwrap_or_else(|| mount.station.name.clone());
+    let clean_msg = tips::sanitize_tip_message(&payload.message);
+    let (fee_amount, net_amount) =
+        calculate_tip_split(payload.amount_gross, DEFAULT_TIP_PLATFORM_FEE_BPS);
+    let tx_ref = payload
+        .tx_reference
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let record = if let Some(db) = &state.db {
+        db.create_tip(
+            mount.station.id,
+            target_type,
+            resolved_dj_id,
+            resolved_track_id,
+            &final_recipient,
+            recipient_wallet.as_deref(),
+            &sender_name,
+            &clean_msg,
+            provider,
+            &currency,
+            payload.amount_gross,
+            DEFAULT_TIP_PLATFORM_FEE_BPS,
+            fee_amount,
+            net_amount,
+            tx_ref,
+            TipStatus::Confirmed,
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    } else {
+        TipRecord {
+            id: state.tip_hub.next_id(),
+            station_id: mount.station.id,
+            target_type,
+            dj_id: resolved_dj_id,
+            track_id: resolved_track_id,
+            recipient_name: final_recipient,
+            recipient_wallet,
+            sender_name,
+            message: clean_msg,
+            provider,
+            currency,
+            amount_gross: payload.amount_gross,
+            platform_fee_bps: DEFAULT_TIP_PLATFORM_FEE_BPS,
+            platform_fee_amount: fee_amount,
+            recipient_net_amount: net_amount,
+            tx_reference: tx_ref.map(str::to_string),
+            status: TipStatus::Confirmed,
+            created_at: chrono::Utc::now(),
+        }
+    };
+
+    state.tip_hub.publish(&shortcode, record.clone());
+    info!(
+        station = %shortcode,
+        target = %record.target_type.as_str(),
+        provider = %record.provider.as_str(),
+        gross = record.amount_gross,
+        fee = record.platform_fee_amount,
+        net = record.recipient_net_amount,
+        currency = %record.currency,
+        "recorded hybrid listener tip"
+    );
+
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn saweria_tip_webhook(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    headers: HeaderMap,
+    Json(payload): Json<SaweriaWebhookPayload>,
+) -> Result<(StatusCode, Json<TipRecord>), (StatusCode, Json<ApiError>)> {
+    // Optional shared secret check via RUSTCAST_SAWERIA_SECRET env var
+    if let Ok(expected) = std::env::var("RUSTCAST_SAWERIA_SECRET") {
+        if !expected.trim().is_empty() {
+            let provided = headers
+                .get("x-saweria-secret")
+                .or_else(|| headers.get("saweria-callback-signature"))
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if provided != expected.trim() {
+                return Err(err_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid Saweria webhook secret",
+                ));
+            }
+        }
+    }
+
+    let req = SubmitTipRequest {
+        target_type: payload.target_type.unwrap_or_else(|| "dj".into()),
+        dj_id: payload.dj_id,
+        track_id: payload.track_id,
+        recipient_name: None,
+        sender_name: payload
+            .donator_name
+            .unwrap_or_else(|| "Saweria Supporter".into()),
+        message: payload.message.unwrap_or_default(),
+        provider: "saweria".into(),
+        currency: Some("IDR".into()),
+        amount_gross: payload.amount_raw.unwrap_or(0.0),
+        tx_reference: payload.id,
+    };
+
+    submit_station_tip(State(state), Path(shortcode), Json(req)).await
+}
+
+async fn list_station_tips(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<TipRecord>>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if let Some(db) = &state.db {
+        let rows = db
+            .list_tips(mount.station.id, 50)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(Json(rows))
+    } else {
+        Ok(Json(state.tip_hub.list_recent(&shortcode, 50)))
+    }
+}
+
+async fn update_tip_status(
+    State(state): State<AppState>,
+    Path((shortcode, tip_id)): Path<(String, u64)>,
+    Json(payload): Json<UpdateTipStatusRequest>,
+) -> Result<Json<TipRecord>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let db = state.db.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let status = TipStatus::from_str_lossy(&payload.status);
+    let updated = db
+        .update_tip_status(mount.station.id, tip_id, status)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(updated))
+}
+
+async fn station_tip_ledger(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<TipEarningsLedgerRow>>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if let Some(db) = &state.db {
+        let rows = db
+            .tip_earnings_ledger(mount.station.id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(Json(rows))
+    } else {
+        Ok(Json(state.tip_hub.ephemeral_ledger(&shortcode)))
+    }
+}
+
+async fn station_tip_leaderboard(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<TopSupporterRow>>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if let Some(db) = &state.db {
+        let rows = db
+            .top_supporters(mount.station.id, 20)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(Json(rows))
+    } else {
+        Ok(Json(state.tip_hub.ephemeral_leaderboard(&shortcode, 20)))
+    }
+}
+
+async fn station_tips_sse(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    let _mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let rx = state.tip_hub.subscribe(&shortcode);
+    let stream = BroadcastStream::new(rx).filter_map(|item| async move {
+        match item {
+            Ok(tip) => {
+                let data = serde_json::to_string(&tip).unwrap_or_default();
+                Some(Ok(Event::default().data(data)))
+            }
+            Err(_) => None,
+        }
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
 #[cfg(test)]

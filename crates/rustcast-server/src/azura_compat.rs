@@ -273,6 +273,10 @@ async fn load_station_tracks(state: &AppState, mount: &MountState) -> Vec<Track>
                 album: s.album,
                 file_path: s.file_path,
                 duration_secs: s.duration_secs,
+                is_independent: false,
+                artist_tipping_enabled: false,
+                artist_wallet_address: None,
+                artist_payout_info: None,
             })
             .collect()
     }
@@ -388,6 +392,10 @@ pub async fn azura_upload_file_base64(
             album: meta.album,
             file_path: meta.file_path,
             duration_secs: meta.duration_secs,
+            is_independent: false,
+            artist_tipping_enabled: false,
+            artist_wallet_address: None,
+            artist_payout_info: None,
         }
     };
 

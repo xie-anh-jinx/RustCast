@@ -5,8 +5,9 @@ use rustcast_core::{
     AnalyticsSummary, ApiKey, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount,
     ListenerSession, LiveRecording, Playlist, PlaylistType, Podcast, PodcastEpisode, RelayProtocol,
     RemoteRelay, RtmpPlatform, RtmpTarget, RustCastError, SongHistoryEntry, SongReactionReport,
-    SongRequestView, StationConfig, StationDspSettings, StationMount, TopSongReport, Track, User,
-    UserRole, VideoOrientation, Webhook, WebhookKind,
+    SongRequestView, StationConfig, StationDspSettings, StationMount, TipEarningsLedgerRow,
+    TipPaymentProvider, TipRecord, TipStatus, TipTargetType, TopSongReport, TopSupporterRow, Track,
+    User, UserRole, VideoOrientation, Webhook, WebhookKind,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
@@ -154,6 +155,10 @@ struct TrackRow {
     album: Option<String>,
     file_path: String,
     duration_secs: i64,
+    is_independent: bool,
+    artist_tipping_enabled: bool,
+    artist_wallet_address: Option<String>,
+    artist_payout_info: Option<String>,
 }
 
 impl From<TrackRow> for Track {
@@ -166,6 +171,10 @@ impl From<TrackRow> for Track {
             album: r.album,
             file_path: r.file_path,
             duration_secs: r.duration_secs.max(0) as u64,
+            is_independent: r.is_independent,
+            artist_tipping_enabled: r.artist_tipping_enabled,
+            artist_wallet_address: r.artist_wallet_address,
+            artist_payout_info: r.artist_payout_info,
         }
     }
 }
@@ -338,6 +347,9 @@ struct DjAccountRow {
     password_hash: String,
     display_name: String,
     is_active: bool,
+    tipping_enabled: bool,
+    wallet_address: Option<String>,
+    payout_info: Option<String>,
     created_at: DateTime<Utc>,
 }
 
@@ -349,7 +361,101 @@ impl From<DjAccountRow> for DjAccount {
             username: r.username,
             display_name: r.display_name,
             is_active: r.is_active,
+            tipping_enabled: r.tipping_enabled,
+            wallet_address: r.wallet_address,
+            payout_info: r.payout_info,
             created_at: r.created_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct TipRecordRow {
+    id: i64,
+    station_id: i64,
+    target_type: String,
+    dj_id: Option<i64>,
+    track_id: Option<i64>,
+    recipient_name: String,
+    recipient_wallet: Option<String>,
+    sender_name: String,
+    message: String,
+    provider: String,
+    currency: String,
+    amount_gross: f64,
+    platform_fee_bps: i32,
+    platform_fee_amount: f64,
+    recipient_net_amount: f64,
+    tx_reference: Option<String>,
+    status: String,
+    created_at: DateTime<Utc>,
+}
+
+impl From<TipRecordRow> for TipRecord {
+    fn from(r: TipRecordRow) -> Self {
+        Self {
+            id: r.id as u64,
+            station_id: r.station_id as u64,
+            target_type: TipTargetType::from_str_lossy(&r.target_type),
+            dj_id: r.dj_id.map(|v| v as u64),
+            track_id: r.track_id.map(|v| v as u64),
+            recipient_name: r.recipient_name,
+            recipient_wallet: r.recipient_wallet,
+            sender_name: r.sender_name,
+            message: r.message,
+            provider: TipPaymentProvider::from_str_lossy(&r.provider),
+            currency: r.currency,
+            amount_gross: r.amount_gross,
+            platform_fee_bps: r.platform_fee_bps.max(0) as u32,
+            platform_fee_amount: r.platform_fee_amount,
+            recipient_net_amount: r.recipient_net_amount,
+            tx_reference: r.tx_reference,
+            status: TipStatus::from_str_lossy(&r.status),
+            created_at: r.created_at,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct TipLedgerRowDb {
+    target_type: String,
+    recipient_name: String,
+    currency: String,
+    tip_count: i64,
+    gross_total: f64,
+    platform_fee_total: f64,
+    net_total: f64,
+}
+
+impl From<TipLedgerRowDb> for TipEarningsLedgerRow {
+    fn from(r: TipLedgerRowDb) -> Self {
+        Self {
+            target_type: TipTargetType::from_str_lossy(&r.target_type),
+            recipient_name: r.recipient_name,
+            currency: r.currency,
+            tip_count: r.tip_count,
+            gross_total: r.gross_total,
+            platform_fee_total: r.platform_fee_total,
+            net_total: r.net_total,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct TopSupporterRowDb {
+    sender_name: String,
+    currency: String,
+    tip_count: i64,
+    total_amount: f64,
+}
+
+impl From<TopSupporterRowDb> for TopSupporterRow {
+    fn from(r: TopSupporterRowDb) -> Self {
+        Self {
+            sender_name: r.sender_name,
+            currency: r.currency,
+            tip_count: r.tip_count,
+            total_amount: r.total_amount,
         }
     }
 }
@@ -784,7 +890,8 @@ impl Database {
                 artist = EXCLUDED.artist,
                 album = EXCLUDED.album,
                 duration_secs = EXCLUDED.duration_secs
-            RETURNING id, station_id, title, artist, album, file_path, duration_secs
+            RETURNING id, station_id, title, artist, album, file_path, duration_secs,
+                      is_independent, artist_tipping_enabled, artist_wallet_address, artist_payout_info
             "#,
         )
         .bind(station_id as i64)
@@ -803,7 +910,8 @@ impl Database {
     pub async fn list_tracks(&self, station_id: u64) -> Result<Vec<Track>, RustCastError> {
         let rows = sqlx::query_as::<_, TrackRow>(
             r#"
-            SELECT id, station_id, title, artist, album, file_path, duration_secs
+            SELECT id, station_id, title, artist, album, file_path, duration_secs,
+                   is_independent, artist_tipping_enabled, artist_wallet_address, artist_payout_info
             FROM tracks
             WHERE station_id = $1
             ORDER BY id DESC
@@ -834,7 +942,8 @@ impl Database {
     ) -> Result<Option<Track>, RustCastError> {
         let row = sqlx::query_as::<_, TrackRow>(
             r#"
-            SELECT id, station_id, title, artist, album, file_path, duration_secs
+            SELECT id, station_id, title, artist, album, file_path, duration_secs,
+                   is_independent, artist_tipping_enabled, artist_wallet_address, artist_payout_info
             FROM tracks
             WHERE id = $1 AND station_id = $2
             "#,
@@ -965,7 +1074,8 @@ impl Database {
     pub async fn list_playlist_tracks(&self, playlist_id: u64) -> Result<Vec<Track>, RustCastError> {
         let rows = sqlx::query_as::<_, TrackRow>(
             r#"
-            SELECT t.id, t.station_id, t.title, t.artist, t.album, t.file_path, t.duration_secs
+            SELECT t.id, t.station_id, t.title, t.artist, t.album, t.file_path, t.duration_secs,
+                   t.is_independent, t.artist_tipping_enabled, t.artist_wallet_address, t.artist_payout_info
             FROM tracks t
             INNER JOIN playlist_tracks pt ON pt.track_id = t.id
             WHERE pt.playlist_id = $1
@@ -1109,7 +1219,8 @@ impl Database {
             r#"
             INSERT INTO dj_accounts (station_id, username, password_hash, display_name)
             VALUES ($1, $2, $3, $4)
-            RETURNING id, station_id, username, password_hash, display_name, is_active, created_at
+            RETURNING id, station_id, username, password_hash, display_name, is_active,
+                      tipping_enabled, wallet_address, payout_info, created_at
             "#,
         )
         .bind(station_id as i64)
@@ -1126,7 +1237,8 @@ impl Database {
     pub async fn list_dj_accounts(&self, station_id: u64) -> Result<Vec<DjAccount>, RustCastError> {
         let rows = sqlx::query_as::<_, DjAccountRow>(
             r#"
-            SELECT id, station_id, username, password_hash, display_name, is_active, created_at
+            SELECT id, station_id, username, password_hash, display_name, is_active,
+                   tipping_enabled, wallet_address, payout_info, created_at
             FROM dj_accounts
             WHERE station_id = $1
             ORDER BY id ASC
@@ -1147,7 +1259,8 @@ impl Database {
     ) -> Result<Option<(DjAccount, String)>, RustCastError> {
         let row = sqlx::query_as::<_, DjAccountRow>(
             r#"
-            SELECT id, station_id, username, password_hash, display_name, is_active, created_at
+            SELECT id, station_id, username, password_hash, display_name, is_active,
+                   tipping_enabled, wallet_address, payout_info, created_at
             FROM dj_accounts
             WHERE station_id = $1 AND username = $2 AND is_active = TRUE
             "#,
@@ -2273,6 +2386,282 @@ impl Database {
         .map_err(map_db_err)?;
 
         Ok(res.rows_affected() > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 18A: Hybrid Tipping / Sawer System & Indie Artist Whitelist
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_track_indie_tipping(
+        &self,
+        station_id: u64,
+        track_id: u64,
+        is_independent: bool,
+        artist_tipping_enabled: bool,
+        artist_wallet_address: Option<&str>,
+        artist_payout_info: Option<&str>,
+    ) -> Result<Option<Track>, RustCastError> {
+        let row = sqlx::query_as::<_, TrackRow>(
+            r#"
+            UPDATE tracks
+            SET is_independent = $3,
+                artist_tipping_enabled = $4,
+                artist_wallet_address = $5,
+                artist_payout_info = $6
+            WHERE station_id = $1 AND id = $2
+            RETURNING id, station_id, title, artist, album, file_path, duration_secs,
+                      is_independent, artist_tipping_enabled, artist_wallet_address, artist_payout_info
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(track_id as i64)
+        .bind(is_independent)
+        .bind(is_independent && artist_tipping_enabled)
+        .bind(artist_wallet_address)
+        .bind(artist_payout_info)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn list_indie_tippable_tracks(
+        &self,
+        station_id: u64,
+    ) -> Result<Vec<Track>, RustCastError> {
+        let rows = sqlx::query_as::<_, TrackRow>(
+            r#"
+            SELECT id, station_id, title, artist, album, file_path, duration_secs,
+                   is_independent, artist_tipping_enabled, artist_wallet_address, artist_payout_info
+            FROM tracks
+            WHERE station_id = $1 AND is_independent = TRUE AND artist_tipping_enabled = TRUE
+            ORDER BY id DESC
+            "#,
+        )
+        .bind(station_id as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn update_dj_tipping(
+        &self,
+        station_id: u64,
+        dj_id: u64,
+        tipping_enabled: bool,
+        wallet_address: Option<&str>,
+        payout_info: Option<&str>,
+    ) -> Result<Option<DjAccount>, RustCastError> {
+        let row = sqlx::query_as::<_, DjAccountRow>(
+            r#"
+            UPDATE dj_accounts
+            SET tipping_enabled = $3,
+                wallet_address = $4,
+                payout_info = $5
+            WHERE station_id = $1 AND id = $2
+            RETURNING id, station_id, username, password_hash, display_name, is_active,
+                      tipping_enabled, wallet_address, payout_info, created_at
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(dj_id as i64)
+        .bind(tipping_enabled)
+        .bind(wallet_address)
+        .bind(payout_info)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn get_dj_account(
+        &self,
+        station_id: u64,
+        dj_id: u64,
+    ) -> Result<Option<DjAccount>, RustCastError> {
+        let row = sqlx::query_as::<_, DjAccountRow>(
+            r#"
+            SELECT id, station_id, username, password_hash, display_name, is_active,
+                   tipping_enabled, wallet_address, payout_info, created_at
+            FROM dj_accounts
+            WHERE station_id = $1 AND id = $2
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(dj_id as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(Into::into))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_tip(
+        &self,
+        station_id: u64,
+        target_type: TipTargetType,
+        dj_id: Option<u64>,
+        track_id: Option<u64>,
+        recipient_name: &str,
+        recipient_wallet: Option<&str>,
+        sender_name: &str,
+        message: &str,
+        provider: TipPaymentProvider,
+        currency: &str,
+        amount_gross: f64,
+        platform_fee_bps: u32,
+        platform_fee_amount: f64,
+        recipient_net_amount: f64,
+        tx_reference: Option<&str>,
+        status: TipStatus,
+    ) -> Result<TipRecord, RustCastError> {
+        let row = sqlx::query_as::<_, TipRecordRow>(
+            r#"
+            INSERT INTO station_tips (
+                station_id, target_type, dj_id, track_id, recipient_name, recipient_wallet,
+                sender_name, message, provider, currency, amount_gross, platform_fee_bps,
+                platform_fee_amount, recipient_net_amount, tx_reference, status
+            )
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+            RETURNING id, station_id, target_type, dj_id, track_id, recipient_name, recipient_wallet,
+                      sender_name, message, provider, currency, amount_gross, platform_fee_bps,
+                      platform_fee_amount, recipient_net_amount, tx_reference, status, created_at
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(target_type.as_str())
+        .bind(dj_id.map(|v| v as i64))
+        .bind(track_id.map(|v| v as i64))
+        .bind(recipient_name)
+        .bind(recipient_wallet)
+        .bind(sender_name)
+        .bind(message)
+        .bind(provider.as_str())
+        .bind(currency)
+        .bind(amount_gross)
+        .bind(platform_fee_bps as i32)
+        .bind(platform_fee_amount)
+        .bind(recipient_net_amount)
+        .bind(tx_reference)
+        .bind(status.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.into())
+    }
+
+    pub async fn list_tips(
+        &self,
+        station_id: u64,
+        limit: i64,
+    ) -> Result<Vec<TipRecord>, RustCastError> {
+        let rows = sqlx::query_as::<_, TipRecordRow>(
+            r#"
+            SELECT id, station_id, target_type, dj_id, track_id, recipient_name, recipient_wallet,
+                   sender_name, message, provider, currency, amount_gross, platform_fee_bps,
+                   platform_fee_amount, recipient_net_amount, tx_reference, status, created_at
+            FROM station_tips
+            WHERE station_id = $1
+            ORDER BY created_at DESC, id DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn update_tip_status(
+        &self,
+        station_id: u64,
+        tip_id: u64,
+        status: TipStatus,
+    ) -> Result<Option<TipRecord>, RustCastError> {
+        let row = sqlx::query_as::<_, TipRecordRow>(
+            r#"
+            UPDATE station_tips
+            SET status = $3
+            WHERE station_id = $1 AND id = $2
+            RETURNING id, station_id, target_type, dj_id, track_id, recipient_name, recipient_wallet,
+                      sender_name, message, provider, currency, amount_gross, platform_fee_bps,
+                      platform_fee_amount, recipient_net_amount, tx_reference, status, created_at
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(tip_id as i64)
+        .bind(status.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn tip_earnings_ledger(
+        &self,
+        station_id: u64,
+    ) -> Result<Vec<TipEarningsLedgerRow>, RustCastError> {
+        let rows = sqlx::query_as::<_, TipLedgerRowDb>(
+            r#"
+            SELECT
+                target_type,
+                recipient_name,
+                currency,
+                COUNT(*)::BIGINT AS tip_count,
+                COALESCE(SUM(amount_gross), 0.0)::DOUBLE PRECISION AS gross_total,
+                COALESCE(SUM(platform_fee_amount), 0.0)::DOUBLE PRECISION AS platform_fee_total,
+                COALESCE(SUM(recipient_net_amount), 0.0)::DOUBLE PRECISION AS net_total
+            FROM station_tips
+            WHERE station_id = $1 AND status IN ('confirmed', 'settled')
+            GROUP BY target_type, recipient_name, currency
+            ORDER BY gross_total DESC
+            "#,
+        )
+        .bind(station_id as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn top_supporters(
+        &self,
+        station_id: u64,
+        limit: i64,
+    ) -> Result<Vec<TopSupporterRow>, RustCastError> {
+        let rows = sqlx::query_as::<_, TopSupporterRowDb>(
+            r#"
+            SELECT
+                sender_name,
+                currency,
+                COUNT(*)::BIGINT AS tip_count,
+                COALESCE(SUM(amount_gross), 0.0)::DOUBLE PRECISION AS total_amount
+            FROM station_tips
+            WHERE station_id = $1 AND status IN ('confirmed', 'settled')
+            GROUP BY sender_name, currency
+            ORDER BY total_amount DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(limit.clamp(1, 50))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 }
 

@@ -36,6 +36,7 @@ services:
     ports:
       - "8000:8000"
       - "8005:8005"
+      - "${RUSTCAST_RTMP_PORT:-1935}:1935"
     volumes:
       - rustcast_media:/app/media
       - rustcast_data:/app/data

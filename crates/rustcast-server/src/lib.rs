@@ -6,6 +6,7 @@ pub mod media;
 pub mod metrics;
 pub mod podcasts;
 pub mod public_ui;
+pub mod rtmp_ingest;
 pub mod state;
 pub mod ui;
 pub mod visual_autodj;
@@ -136,6 +137,15 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/stations/:shortcode/visual-autodj/background",
             post(upload_visual_autodj_background).layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
+        )
+        // Phase 17C: OBS / External RTMP Ingest Server
+        .route(
+            "/api/stations/:shortcode/rtmp-ingest/start",
+            post(start_rtmp_ingest),
+        )
+        .route(
+            "/api/stations/:shortcode/rtmp-ingest/stop",
+            post(stop_rtmp_ingest),
         )
         // Podcasts & episodes mutations
         .route("/api/stations/:shortcode/podcasts", post(create_podcast))
@@ -317,6 +327,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/stations/:shortcode/visual-autodj/status",
             get(visual_autodj_status),
+        )
+        .route(
+            "/api/stations/:shortcode/rtmp-ingest/status",
+            get(rtmp_ingest_status),
         )
         .route("/api/stations/:shortcode/podcasts", get(list_podcasts))
         .route("/api/stations/:shortcode/schedule", get(station_schedule_json))
@@ -3732,6 +3746,92 @@ async fn upload_visual_autodj_background(
         StatusCode::BAD_REQUEST,
         "no background file field found in multipart upload",
     ))
+}
+
+// -----------------------------------------------------------------------------
+// Phase 17C: OBS / External RTMP Ingest Server
+// -----------------------------------------------------------------------------
+
+async fn rtmp_ingest_status(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<rtmp_ingest::RtmpIngestStatus>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let default_key = format!("{}_{}", shortcode, mount.station.harbor_password);
+    Ok(Json(state.rtmp_ingest.status(&shortcode, &default_key).await))
+}
+
+async fn start_rtmp_ingest(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    payload: Option<Json<rtmp_ingest::RtmpIngestConfig>>,
+) -> Result<Json<rtmp_ingest::RtmpIngestStatus>, (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "station not found"))?;
+    let cfg = payload.map(|Json(c)| c).unwrap_or_default();
+
+    let rtmp_targets = if let Some(db) = &state.db {
+        db.list_enabled_rtmp_targets(mount.station.id)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    // Stop any running 24/7 Visual AutoDJ so it doesn't compete for HLS / RTMP targets
+    state
+        .visual_autodj
+        .stop(&shortcode, &state.video_live)
+        .await;
+
+    let status = state
+        .rtmp_ingest
+        .start(
+            mount,
+            &state.liq_cfg.data_dir,
+            cfg,
+            rtmp_targets,
+            std::sync::Arc::clone(&state.video_live),
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    record_audit(
+        &state,
+        "admin",
+        "rtmp_ingest.start",
+        &shortcode,
+        &format!("port={} targets={}", status.port, status.rtmp_targets.len()),
+    )
+    .await;
+
+    Ok(Json(status))
+}
+
+async fn stop_rtmp_ingest(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let _mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let stopped = state
+        .rtmp_ingest
+        .stop(&shortcode, &state.video_live)
+        .await;
+    if stopped {
+        record_audit(&state, "admin", "rtmp_ingest.stop", &shortcode, "stopped").await;
+    }
+    Ok(Json(serde_json::json!({
+        "stopped": stopped,
+        "message": if stopped { "OBS / RTMP Ingest stopped" } else { "OBS / RTMP Ingest was not running" }
+    })))
 }
 
 #[cfg(test)]

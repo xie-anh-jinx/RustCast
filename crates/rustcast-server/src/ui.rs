@@ -300,6 +300,25 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         </div>
         <div id="vis-status" class="muted" style="margin-top:0.65rem">Status: Stopped</div>
       </div>
+
+      <div class="card">
+        <h2>OBS / External RTMP Ingest (OBS Studio · Larix · PRISM Live)</h2>
+        <div class="muted" style="margin-bottom:0.65rem">
+          Stream from OBS Studio or mobile RTMP apps directly into RustCast, and auto-relay simultaneously to Radio Audio + YouTube/TikTok + Web HLS.
+        </div>
+        <div class="row" style="margin-bottom:0.65rem">
+          <input type="number" id="obs-port" value="1935" style="width:95px" title="RTMP Listen Port" />
+          <input type="text" id="obs-key" placeholder="Custom Stream Key (optional)" style="min-width:220px" />
+          <label><input type="checkbox" id="obs-rtmp" checked /> Restream to RTMP Targets</label>
+          <label><input type="checkbox" id="obs-hls" checked /> Publish Video HLS</label>
+          <label><input type="checkbox" id="obs-rearm" checked /> Auto Re-Arm</label>
+        </div>
+        <div class="row">
+          <button class="primary" onclick="startRtmpIngest()">Arm OBS RTMP Ingest</button>
+          <button class="danger" onclick="stopRtmpIngest()">Stop RTMP Ingest</button>
+        </div>
+        <div id="obs-status" class="muted" style="margin-top:0.65rem">Status: Stopped</div>
+      </div>
     </section>
 
     <!-- TAB: DJS -->
@@ -556,7 +575,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       if (sse) sse.close();
       sse = new EventSource(`/api/nowplaying/sse?station=${encodeURIComponent(sc)}`);
       sse.onmessage = (ev) => { try { renderNowPlaying(JSON.parse(ev.data)); } catch (_) {} };
-      loadMedia(); loadPlaylists(); loadMounts(); loadRelays(); loadRtmpTargets(); loadVisualAutoDjStatus(); loadDjs(); loadPodcasts(); loadRecordings(); loadWebhooks();
+      loadMedia(); loadPlaylists(); loadMounts(); loadRelays(); loadRtmpTargets(); loadVisualAutoDjStatus(); loadRtmpIngestStatus(); loadDjs(); loadPodcasts(); loadRecordings(); loadWebhooks();
     }
 
     async function saveDspSettings() {
@@ -778,6 +797,47 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const data = await res.json();
       toast(data.message || 'Stopped');
       loadVisualAutoDjStatus();
+    }
+
+    async function loadRtmpIngestStatus() {
+      const st = await (await fetch(`/api/stations/${currentShortcode}/rtmp-ingest/status`)).json();
+      const el = document.getElementById('obs-status');
+      const host = location.hostname || '127.0.0.1';
+      const serverUrl = `rtmp://${host}:${st.port}/${st.app_path}`;
+      if (st.listening) {
+        const stateBadge = st.live
+          ? '<strong style="color:#ef4444">LIVE BROADCASTING</strong>'
+          : '<strong style="color:#34d399">ARMED / WAITING FOR OBS</strong>';
+        const targets = (st.rtmp_targets || []).join(', ') || 'Radio + HLS only';
+        el.innerHTML = `Status: ${stateBadge} · OBS Server: <code>${serverUrl}</code> · Key: <code>${st.stream_key_masked}</code> · Targets: ${targets}`
+          + (st.hls_url ? ` · <a href="${st.hls_url}" target="_blank">Video HLS</a>` : '');
+      } else {
+        el.innerHTML = `Status: Stopped · OBS Server URL when armed: <code>${serverUrl}</code>`;
+      }
+    }
+    async function startRtmpIngest() {
+      const customKey = document.getElementById('obs-key').value.trim();
+      const res = await fetch(`/api/stations/${currentShortcode}/rtmp-ingest/start`, {
+        method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          port: parseInt(document.getElementById('obs-port').value, 10) || 1935,
+          stream_key: customKey || null,
+          enable_rtmp: document.getElementById('obs-rtmp').checked,
+          enable_hls: document.getElementById('obs-hls').checked,
+          auto_rearm: document.getElementById('obs-rearm').checked,
+        }),
+      });
+      const data = await res.json();
+      toast(res.ok ? `OBS RTMP Ingest armed on port ${data.port}` : (data.error || 'Failed to start'));
+      loadRtmpIngestStatus();
+    }
+    async function stopRtmpIngest() {
+      const res = await fetch(`/api/stations/${currentShortcode}/rtmp-ingest/stop`, {
+        method: 'POST', headers: authHeaders(),
+      });
+      const data = await res.json();
+      toast(data.message || 'Stopped');
+      loadRtmpIngestStatus();
     }
 
     async function loadDjs() {

@@ -27,12 +27,12 @@ use base64::Engine as _;
 use futures_util::StreamExt;
 use rustcast_core::{
     calculate_tip_split, AnalyticsSummary, ApiKey, AudioFormat, AuditLogEntry, CreateStationInput,
-    DjAccount, EngineStatus, ListenerSession, LiveRecording, NowPlaying, Playlist, PlaylistType,
-    Podcast, PodcastEpisode, RelayProtocol, RemoteRelay, RtmpPlatform, RtmpTarget,
-    SongHistoryEntry, SongReactionReport, SongRequestView, StationConfig, StationDspSettings,
-    StationMount, TipEarningsLedgerRow, TipPaymentProvider, TipRecord, TipStatus, TipTargetType,
-    TopSongReport, TopSupporterRow, Track, User, UserRole, VideoOrientation, Webhook, WebhookKind,
-    DEFAULT_TIP_PLATFORM_FEE_BPS,
+    DjAccount, EngineStatus, ListenerSession, LiveRecording, NowPlaying, PendingPayoutRow,
+    Playlist, PlaylistType, Podcast, PodcastEpisode, RelayProtocol, RemoteRelay, RtmpPlatform,
+    RtmpTarget, SongHistoryEntry, SongReactionReport, SongRequestView, StationConfig,
+    StationDspSettings, StationMount, TipEarningsLedgerRow, TipPaymentProvider, TipPayoutBatch,
+    TipRecord, TipStatus, TipTargetType, TopSongReport, TopSupporterRow, Track, User, UserRole,
+    VideoOrientation, Webhook, WebhookKind, DEFAULT_TIP_PLATFORM_FEE_BPS,
 };
 use rustcast_stream::{IcyInterleaver, DEFAULT_ICY_METAINT};
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/stations/:shortcode/tips/:tip_id/status",
             post(update_tip_status),
+        )
+        .route(
+            "/api/stations/:shortcode/tips/payouts/settle",
+            post(settle_station_payout_batch),
         )
         // Podcasts & episodes mutations
         .route("/api/stations/:shortcode/podcasts", post(create_podcast))
@@ -367,6 +371,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/stations/:shortcode/tips/ledger",
             get(station_tip_ledger),
+        )
+        .route(
+            "/api/stations/:shortcode/tips/ledger.csv",
+            get(station_tip_ledger_csv),
+        )
+        .route(
+            "/api/stations/:shortcode/tips/payouts/pending",
+            get(station_pending_payouts),
+        )
+        .route(
+            "/api/stations/:shortcode/tips/payouts",
+            get(station_payout_batches),
         )
         .route(
             "/api/stations/:shortcode/tips/leaderboard",
@@ -4700,6 +4716,137 @@ async fn station_tip_ledger(
     } else {
         Ok(Json(state.tip_hub.ephemeral_ledger(&shortcode)))
     }
+}
+
+async fn station_tip_ledger_csv(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Response, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let rows = if let Some(db) = &state.db {
+        db.tip_earnings_ledger(mount.station.id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    } else {
+        state.tip_hub.ephemeral_ledger(&shortcode)
+    };
+    let csv = tips::render_tip_ledger_csv(&rows);
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"rustcast-tips-ledger-{shortcode}.csv\""),
+        )
+        .body(Body::from(csv))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+}
+
+async fn station_pending_payouts(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<PendingPayoutRow>>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if let Some(db) = &state.db {
+        let rows = db
+            .list_pending_payouts(mount.station.id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(Json(rows))
+    } else {
+        Ok(Json(state.tip_hub.ephemeral_pending_payouts(&shortcode)))
+    }
+}
+
+#[derive(Deserialize)]
+struct SettlePayoutBatchRequest {
+    target_type: String,
+    recipient_name: String,
+    currency: String,
+    payout_tx_ref: Option<String>,
+    #[serde(default)]
+    notes: String,
+}
+
+async fn settle_station_payout_batch(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+    Json(payload): Json<SettlePayoutBatchRequest>,
+) -> Result<(StatusCode, Json<TipPayoutBatch>), (StatusCode, Json<ApiError>)> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "station not found"))?;
+    let db = state.db.as_ref().ok_or_else(|| {
+        err_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL DATABASE_URL is required for batch payout settlement",
+        )
+    })?;
+
+    let target_type = TipTargetType::from_str_lossy(&payload.target_type);
+    let tx_ref = payload
+        .payout_tx_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let batch = db
+        .settle_recipient_payout(
+            mount.station.id,
+            target_type,
+            payload.recipient_name.trim(),
+            payload.currency.trim(),
+            tx_ref,
+            payload.notes.trim(),
+            "admin",
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| {
+            err_resp(
+                StatusCode::NOT_FOUND,
+                "no unsettled confirmed tips found for this recipient and currency",
+            )
+        })?;
+
+    record_audit(
+        &state,
+        "admin",
+        "tips.payout_settle",
+        &shortcode,
+        &format!(
+            "recipient={} net={} {} tips={}",
+            batch.recipient_name, batch.net_payout_total, batch.currency, batch.tip_count
+        ),
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(batch)))
+}
+
+async fn station_payout_batches(
+    State(state): State<AppState>,
+    Path(shortcode): Path<String>,
+) -> Result<Json<Vec<TipPayoutBatch>>, StatusCode> {
+    let mount = state
+        .hub
+        .by_shortcode(&shortcode)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let Some(db) = &state.db else {
+        return Ok(Json(Vec::new()));
+    };
+    let rows = db
+        .list_payout_batches(mount.station.id, 100)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows))
 }
 
 async fn station_tip_leaderboard(

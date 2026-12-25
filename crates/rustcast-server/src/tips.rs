@@ -6,7 +6,9 @@
 //! - Basic message sanitizer / profanity guard for YouTube & TikTok live overlays
 //! - Transparent OBS / Browser Source Alert Overlay (`/public/:shortcode/alerts`)
 
-use rustcast_core::{StationConfig, TipEarningsLedgerRow, TipRecord, TopSupporterRow};
+use rustcast_core::{
+    PendingPayoutRow, StationConfig, TipEarningsLedgerRow, TipRecord, TipStatus, TopSupporterRow,
+};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
@@ -164,6 +166,64 @@ impl TipHub {
         out.truncate(limit);
         out
     }
+
+    /// Computes unsettled (confirmed, not yet settled) balances in ephemeral in-memory mode.
+    pub fn ephemeral_pending_payouts(&self, shortcode: &str) -> Vec<PendingPayoutRow> {
+        let tips = self.list_recent(shortcode, MAX_RECENT_TIPS);
+        let mut map: HashMap<(String, String, String), PendingPayoutRow> = HashMap::new();
+        for t in tips {
+            if t.status != TipStatus::Confirmed {
+                continue;
+            }
+            let key = (
+                t.target_type.as_str().to_string(),
+                t.recipient_name.clone(),
+                t.currency.clone(),
+            );
+            let entry = map.entry(key).or_insert_with(|| PendingPayoutRow {
+                target_type: t.target_type,
+                recipient_name: t.recipient_name.clone(),
+                recipient_wallet: t.recipient_wallet.clone(),
+                currency: t.currency.clone(),
+                tip_count: 0,
+                gross_total: 0.0,
+                platform_fee_total: 0.0,
+                net_payout_total: 0.0,
+            });
+            entry.tip_count += 1;
+            entry.gross_total += t.amount_gross;
+            entry.platform_fee_total += t.platform_fee_amount;
+            entry.net_payout_total += t.recipient_net_amount;
+        }
+        let mut out: Vec<_> = map.into_values().collect();
+        out.sort_by(|a, b| {
+            b.net_payout_total
+                .partial_cmp(&a.net_payout_total)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        out
+    }
+}
+
+/// Renders the Tip Earnings Ledger as an RFC 4180 CSV spreadsheet for accounting/payouts.
+pub fn render_tip_ledger_csv(rows: &[TipEarningsLedgerRow]) -> String {
+    let mut out = String::from(
+        "target_type,recipient_name,currency,tip_count,gross_total,platform_fee_5pct,net_payout_95pct\n",
+    );
+    for r in rows {
+        let escaped_name = r.recipient_name.replace('"', "\"\"");
+        out.push_str(&format!(
+            "{},\"{}\",{},{},{:.6},{:.6},{:.6}\n",
+            r.target_type.as_str(),
+            escaped_name,
+            r.currency,
+            r.tip_count,
+            r.gross_total,
+            r.platform_fee_total,
+            r.net_total
+        ));
+    }
+    out
 }
 
 /// Sanitizes listener tip messages for safe display on YouTube/TikTok live overlays.
@@ -197,7 +257,6 @@ pub fn sanitize_tip_message(raw: &str) -> String {
 }
 
 /// Renders a transparent OBS / YouTube / TikTok Live Alert Overlay (`/public/:shortcode/alerts`).
-/// Append `?tts=1` to automatically read incoming tip messages aloud via Web Speech API.
 pub fn render_tip_alert_overlay(station: &StationConfig) -> String {
     let shortcode = &station.shortcode;
     let name = station
@@ -271,7 +330,6 @@ pub fn render_tip_alert_overlay(station: &StationConfig) -> String {
 
   <script>
     const shortcode = "{shortcode}";
-    const ttsEnabled = new URLSearchParams(location.search).get('tts') === '1';
     const queue = [];
     let showing = false;
 
@@ -318,14 +376,6 @@ pub fn render_tip_alert_overlay(station: &StationConfig) -> String {
       requestAnimationFrame(() => box.classList.add('show'));
       playChime();
 
-      if (ttsEnabled && window.speechSynthesis) {{
-        const utter = new SpeechSynthesisUtterance(
-          `${{tip.sender_name}} menyawer ${{amtText}} untuk ${{tip.recipient_name}}. ${{tip.message || ''}}`
-        );
-        utter.lang = 'id-ID';
-        window.speechSynthesis.speak(utter);
-      }}
-
       setTimeout(() => {{
         box.classList.remove('show');
         setTimeout(() => {{ showing = false; showNext(); }}, 420);
@@ -370,6 +420,22 @@ mod tests {
             "Keren banget lagunya!"
         );
         assert_eq!(sanitize_tip_message("Dasar ANJING keren"), "Dasar ****** keren");
+    }
+
+    #[test]
+    fn renders_tip_ledger_csv_with_five_percent_split() {
+        let csv = render_tip_ledger_csv(&[TipEarningsLedgerRow {
+            target_type: rustcast_core::TipTargetType::Artist,
+            recipient_name: "Band Indie \"Senja\"".into(),
+            currency: "IDR".into(),
+            tip_count: 3,
+            gross_total: 100_000.0,
+            platform_fee_total: 5_000.0,
+            net_total: 95_000.0,
+        }]);
+        assert!(csv.starts_with("target_type,recipient_name,currency,tip_count"));
+        assert!(csv.contains("\"Band Indie \"\"Senja\"\"\""));
+        assert!(csv.contains("95000.000000"));
     }
 }
 

@@ -3,11 +3,12 @@
 use chrono::{DateTime, Utc};
 use rustcast_core::{
     AnalyticsSummary, ApiKey, AudioFormat, AuditLogEntry, CreateStationInput, DjAccount,
-    ListenerSession, LiveRecording, Playlist, PlaylistType, Podcast, PodcastEpisode, RelayProtocol,
-    RemoteRelay, RtmpPlatform, RtmpTarget, RustCastError, SongHistoryEntry, SongReactionReport,
-    SongRequestView, StationConfig, StationDspSettings, StationMount, TipEarningsLedgerRow,
-    TipPaymentProvider, TipRecord, TipStatus, TipTargetType, TopSongReport, TopSupporterRow, Track,
-    User, UserRole, VideoOrientation, Webhook, WebhookKind,
+    ListenerSession, LiveRecording, PendingPayoutRow, Playlist, PlaylistType, Podcast,
+    PodcastEpisode, RelayProtocol, RemoteRelay, RtmpPlatform, RtmpTarget, RustCastError,
+    SongHistoryEntry, SongReactionReport, SongRequestView, StationConfig, StationDspSettings,
+    StationMount, TipEarningsLedgerRow, TipPaymentProvider, TipPayoutBatch, TipRecord, TipStatus,
+    TipTargetType, TopSongReport, TopSupporterRow, Track, User, UserRole, VideoOrientation,
+    Webhook, WebhookKind,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
@@ -456,6 +457,72 @@ impl From<TopSupporterRowDb> for TopSupporterRow {
             currency: r.currency,
             tip_count: r.tip_count,
             total_amount: r.total_amount,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct PendingPayoutRowDb {
+    target_type: String,
+    recipient_name: String,
+    recipient_wallet: Option<String>,
+    currency: String,
+    tip_count: i64,
+    gross_total: f64,
+    platform_fee_total: f64,
+    net_payout_total: f64,
+}
+
+impl From<PendingPayoutRowDb> for PendingPayoutRow {
+    fn from(r: PendingPayoutRowDb) -> Self {
+        Self {
+            target_type: TipTargetType::from_str_lossy(&r.target_type),
+            recipient_name: r.recipient_name,
+            recipient_wallet: r.recipient_wallet,
+            currency: r.currency,
+            tip_count: r.tip_count,
+            gross_total: r.gross_total,
+            platform_fee_total: r.platform_fee_total,
+            net_payout_total: r.net_payout_total,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct TipPayoutBatchRowDb {
+    id: i64,
+    station_id: i64,
+    target_type: String,
+    recipient_name: String,
+    recipient_wallet: Option<String>,
+    currency: String,
+    tip_count: i64,
+    gross_total: f64,
+    platform_fee_total: f64,
+    net_payout_total: f64,
+    payout_tx_ref: Option<String>,
+    notes: String,
+    settled_by: String,
+    settled_at: DateTime<Utc>,
+}
+
+impl From<TipPayoutBatchRowDb> for TipPayoutBatch {
+    fn from(r: TipPayoutBatchRowDb) -> Self {
+        Self {
+            id: r.id as u64,
+            station_id: r.station_id as u64,
+            target_type: TipTargetType::from_str_lossy(&r.target_type),
+            recipient_name: r.recipient_name,
+            recipient_wallet: r.recipient_wallet,
+            currency: r.currency,
+            tip_count: r.tip_count,
+            gross_total: r.gross_total,
+            platform_fee_total: r.platform_fee_total,
+            net_payout_total: r.net_payout_total,
+            payout_tx_ref: r.payout_tx_ref,
+            notes: r.notes,
+            settled_by: r.settled_by,
+            settled_at: r.settled_at,
         }
     }
 }
@@ -2707,6 +2774,161 @@ impl Database {
         )
         .bind(station_id as i64)
         .bind(limit.clamp(1, 50))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 18C: Payout Settlement Batches (95% Recipient / 5% Platform Fee)
+    // -------------------------------------------------------------------------
+
+    pub async fn list_pending_payouts(
+        &self,
+        station_id: u64,
+    ) -> Result<Vec<PendingPayoutRow>, RustCastError> {
+        let rows = sqlx::query_as::<_, PendingPayoutRowDb>(
+            r#"
+            SELECT
+                target_type,
+                recipient_name,
+                MAX(recipient_wallet) AS recipient_wallet,
+                currency,
+                COUNT(*)::BIGINT AS tip_count,
+                COALESCE(SUM(amount_gross), 0.0)::DOUBLE PRECISION AS gross_total,
+                COALESCE(SUM(platform_fee_amount), 0.0)::DOUBLE PRECISION AS platform_fee_total,
+                COALESCE(SUM(recipient_net_amount), 0.0)::DOUBLE PRECISION AS net_payout_total
+            FROM station_tips
+            WHERE station_id = $1 AND status = 'confirmed'
+            GROUP BY target_type, recipient_name, currency
+            ORDER BY net_payout_total DESC
+            "#,
+        )
+        .bind(station_id as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn settle_recipient_payout(
+        &self,
+        station_id: u64,
+        target_type: TipTargetType,
+        recipient_name: &str,
+        currency: &str,
+        payout_tx_ref: Option<&str>,
+        notes: &str,
+        settled_by: &str,
+    ) -> Result<Option<TipPayoutBatch>, RustCastError> {
+        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+
+        let summary = sqlx::query_as::<_, PendingPayoutRowDb>(
+            r#"
+            SELECT
+                target_type,
+                recipient_name,
+                MAX(recipient_wallet) AS recipient_wallet,
+                currency,
+                COUNT(*)::BIGINT AS tip_count,
+                COALESCE(SUM(amount_gross), 0.0)::DOUBLE PRECISION AS gross_total,
+                COALESCE(SUM(platform_fee_amount), 0.0)::DOUBLE PRECISION AS platform_fee_total,
+                COALESCE(SUM(recipient_net_amount), 0.0)::DOUBLE PRECISION AS net_payout_total
+            FROM station_tips
+            WHERE station_id = $1
+              AND status = 'confirmed'
+              AND target_type = $2
+              AND recipient_name = $3
+              AND currency = $4
+            GROUP BY target_type, recipient_name, currency
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(target_type.as_str())
+        .bind(recipient_name)
+        .bind(currency)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+
+        let Some(s) = summary else {
+            return Ok(None);
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE station_tips
+            SET status = 'settled'
+            WHERE station_id = $1
+              AND status = 'confirmed'
+              AND target_type = $2
+              AND recipient_name = $3
+              AND currency = $4
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(target_type.as_str())
+        .bind(recipient_name)
+        .bind(currency)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+
+        let batch = sqlx::query_as::<_, TipPayoutBatchRowDb>(
+            r#"
+            INSERT INTO station_tip_payouts (
+                station_id, target_type, recipient_name, recipient_wallet, currency,
+                tip_count, gross_total, platform_fee_total, net_payout_total,
+                payout_tx_ref, notes, settled_by
+            )
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+            RETURNING id, station_id, target_type, recipient_name, recipient_wallet, currency,
+                      tip_count, gross_total, platform_fee_total, net_payout_total,
+                      payout_tx_ref, notes, settled_by, settled_at
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(target_type.as_str())
+        .bind(&s.recipient_name)
+        .bind(&s.recipient_wallet)
+        .bind(&s.currency)
+        .bind(s.tip_count)
+        .bind(s.gross_total)
+        .bind(s.platform_fee_total)
+        .bind(s.net_payout_total)
+        .bind(payout_tx_ref)
+        .bind(notes)
+        .bind(settled_by)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+
+        tx.commit().await.map_err(map_db_err)?;
+        Ok(Some(batch.into()))
+    }
+
+    pub async fn list_payout_batches(
+        &self,
+        station_id: u64,
+        limit: i64,
+    ) -> Result<Vec<TipPayoutBatch>, RustCastError> {
+        let rows = sqlx::query_as::<_, TipPayoutBatchRowDb>(
+            r#"
+            SELECT id, station_id, target_type, recipient_name, recipient_wallet, currency,
+                   tip_count, gross_total, platform_fee_total, net_payout_total,
+                   payout_tx_ref, notes, settled_by, settled_at
+            FROM station_tip_payouts
+            WHERE station_id = $1
+            ORDER BY settled_at DESC, id DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(station_id as i64)
+        .bind(limit.clamp(1, 200))
         .fetch_all(&self.pool)
         .await
         .map_err(map_db_err)?;

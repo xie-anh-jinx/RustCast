@@ -771,6 +771,38 @@ pub struct TopSupporterRow {
     pub total_amount: f64,
 }
 
+/// Unsettled (confirmed, not yet paid out) balance owed to a DJ or Independent Artist.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingPayoutRow {
+    pub target_type: TipTargetType,
+    pub recipient_name: String,
+    pub recipient_wallet: Option<String>,
+    pub currency: String,
+    pub tip_count: i64,
+    pub gross_total: f64,
+    pub platform_fee_total: f64,
+    pub net_payout_total: f64,
+}
+
+/// Recorded payout settlement batch paid out to a DJ or Independent Artist (Phase 18C).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TipPayoutBatch {
+    pub id: u64,
+    pub station_id: u64,
+    pub target_type: TipTargetType,
+    pub recipient_name: String,
+    pub recipient_wallet: Option<String>,
+    pub currency: String,
+    pub tip_count: i64,
+    pub gross_total: f64,
+    pub platform_fee_total: f64,
+    pub net_payout_total: f64,
+    pub payout_tx_ref: Option<String>,
+    pub notes: String,
+    pub settled_by: String,
+    pub settled_at: DateTime<Utc>,
+}
+
 /// Real-time "Now Playing" snapshot for a station.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NowPlaying {

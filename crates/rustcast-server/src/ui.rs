@@ -377,10 +377,29 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h2>Earnings Ledger (95% Recipient / 5% Platform Fee)</h2>
+        <div class="row" style="justify-content:space-between">
+          <h2>Earnings Ledger (95% Recipient / 5% Platform Fee)</h2>
+          <a id="tip-csv-link" class="primary" href="/api/stations/rustcast/tips/ledger.csv" style="text-decoration:none;padding:0.4rem 0.85rem;border-radius:8px;font-size:0.82rem;background:#6366f1;color:#fff;font-weight:600">Export Ledger CSV</a>
+        </div>
         <table>
           <thead><tr><th>Type</th><th>Recipient</th><th>Currency</th><th>Tips</th><th>Gross</th><th>5% Fee</th><th>95% Net</th></tr></thead>
           <tbody id="tip-ledger-rows"><tr><td colspan="7" class="muted">No confirmed tips yet.</td></tr></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>Pending Payout Settlement Queue (Unsettled 95% Balances)</h2>
+        <table>
+          <thead><tr><th>Type</th><th>Recipient</th><th>Wallet / Payout</th><th>Tips</th><th>Net Owed (95%)</th><th>Action</th></tr></thead>
+          <tbody id="tip-pending-payout-rows"><tr><td colspan="6" class="muted">All confirmed tips have been settled.</td></tr></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>Settled Payout Receipts</h2>
+        <table>
+          <thead><tr><th>Recipient</th><th>Type</th><th>Tips</th><th>95% Net Paid</th><th>Transfer Ref</th><th>Settled At</th></tr></thead>
+          <tbody id="tip-batch-rows"><tr><td colspan="6" class="muted">No payout settlements recorded yet.</td></tr></tbody>
         </table>
       </div>
 
@@ -898,15 +917,19 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
     async function loadTippingAdmin() {
       const origin = location.origin;
       document.getElementById('tip-urls-box').innerHTML =
-        `OBS Alert Overlay: <a href="/public/${currentShortcode}/alerts" target="_blank"><code>${origin}/public/${currentShortcode}/alerts</code></a> `
-        + `(add <code>?tts=1</code> for Indonesian TTS)<br/>`
-        + `Saweria Webhook URL: <code>${origin}/api/stations/${currentShortcode}/tips/webhook/saweria</code>`;
+        `OBS Alert Overlay: <a href="/public/${currentShortcode}/alerts" target="_blank"><code>${origin}/public/${currentShortcode}/alerts</code></a><br/>`
+        + `Saweria Webhook URL: <code>${origin}/api/stations/${currentShortcode}/tips/webhook/saweria</code><br/>`
+        + `Midtrans QRIS Webhook URL: <code>${origin}/api/stations/${currentShortcode}/tips/webhook/midtrans</code>`;
+      const csvLink = document.getElementById('tip-csv-link');
+      if (csvLink) csvLink.href = `/api/stations/${currentShortcode}/tips/ledger.csv`;
 
-      const [tracks, djs, ledger, tips] = await Promise.all([
+      const [tracks, djs, ledger, tips, pendingPayouts, batches] = await Promise.all([
         fetch(`/api/stations/${currentShortcode}/media`).then((r) => r.json()).catch(() => []),
         fetch(`/api/stations/${currentShortcode}/djs`).then((r) => r.json()).catch(() => []),
         fetch(`/api/stations/${currentShortcode}/tips/ledger`).then((r) => r.json()).catch(() => []),
         fetch(`/api/stations/${currentShortcode}/tips`).then((r) => r.json()).catch(() => []),
+        fetch(`/api/stations/${currentShortcode}/tips/payouts/pending`).then((r) => r.json()).catch(() => []),
+        fetch(`/api/stations/${currentShortcode}/tips/payouts`).then((r) => r.json()).catch(() => []),
       ]);
 
       const tSel = document.getElementById('indie-track-id');
@@ -927,6 +950,28 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
       document.getElementById('tip-ledger-rows').innerHTML = ledger.length
         ? ledger.map((l) => `<tr><td>${l.target_type}</td><td>${l.recipient_name}</td><td>${l.currency}</td><td>${l.tip_count}</td><td>${l.gross_total}</td><td>${l.platform_fee_total}</td><td><strong>${l.net_total}</strong></td></tr>`).join('')
         : '<tr><td colspan="7" class="muted">No confirmed tips yet.</td></tr>';
+
+      document.getElementById('tip-pending-payout-rows').innerHTML = pendingPayouts.length
+        ? pendingPayouts.map((p) => `<tr>
+            <td>${p.target_type}</td>
+            <td><strong>${p.recipient_name}</strong></td>
+            <td class="muted">${p.recipient_wallet || '—'}</td>
+            <td>${p.tip_count}</td>
+            <td><strong>${p.net_payout_total} ${p.currency}</strong></td>
+            <td><button class="primary" onclick="settlePayoutBatch('${p.target_type}', '${p.recipient_name.replace(/'/g, "\\'")}', '${p.currency}')">Settle Payout</button></td>
+          </tr>`).join('')
+        : '<tr><td colspan="6" class="muted">All confirmed tips have been settled.</td></tr>';
+
+      document.getElementById('tip-batch-rows').innerHTML = batches.length
+        ? batches.map((b) => `<tr>
+            <td><strong>${b.recipient_name}</strong></td>
+            <td>${b.target_type}</td>
+            <td>${b.tip_count}</td>
+            <td><strong>${b.net_payout_total} ${b.currency}</strong></td>
+            <td class="muted">${b.payout_tx_ref || '—'}</td>
+            <td class="muted">${new Date(b.settled_at).toLocaleString()}</td>
+          </tr>`).join('')
+        : '<tr><td colspan="6" class="muted">No payout settlements recorded yet.</td></tr>';
 
       document.getElementById('tip-recent-rows').innerHTML = tips.length
         ? tips.map((t) => `<tr>
@@ -976,6 +1021,22 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
         body: JSON.stringify({ status: 'settled' }),
       });
       toast(res.ok ? `Tip #${id} marked as settled` : 'Failed to settle tip');
+      loadTippingAdmin();
+    }
+    async function settlePayoutBatch(targetType, recipientName, currency) {
+      const txRef = prompt(`Transfer reference / TX Hash for ${recipientName} (${currency}) — optional:`) || '';
+      const res = await fetch(`/api/stations/${currentShortcode}/tips/payouts/settle`, {
+        method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          target_type: targetType,
+          recipient_name: recipientName,
+          currency,
+          payout_tx_ref: txRef.trim() || null,
+          notes: 'Settled from RustCast Admin',
+        }),
+      });
+      const data = await res.json();
+      toast(res.ok ? `Settled ${data.net_payout_total} ${data.currency} (${data.tip_count} tips) for ${data.recipient_name}` : (data.error || 'Settlement failed'));
       loadTippingAdmin();
     }
 
